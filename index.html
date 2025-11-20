@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wizard's Gambit</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div id="app">
+        <!-- Setup Screen -->
+        <div id="setup-screen" class="screen active">
+            <div class="setup-container">
+                <h1>🔮 Wizard's Gambit 🔮</h1>
+                <p class="tagline">A magical strategy card game!</p>
+
+                <div class="setup-section">
+                    <label for="player-count">Number of Players (2-6):</label>
+                    <select id="player-count">
+                        <option value="2">2 Players</option>
+                        <option value="3">3 Players</option>
+                        <option value="4" selected>4 Players</option>
+                        <option value="5">5 Players</option>
+                        <option value="6">6 Players</option>
+                    </select>
+                </div>
+
+                <div id="player-names-container" class="setup-section">
+                    <!-- Player name inputs will be generated here -->
+                </div>
+
+                <button id="start-game" class="btn btn-primary">Start Game</button>
+            </div>
+        </div>
+
+        <!-- Game Screen -->
+        <div id="game-screen" class="screen">
+            <!-- Game Header -->
+            <div class="game-header">
+                <h2>Wizard's Gambit</h2>
+                <div class="game-info">
+                    <span id="current-player-display">Current Player: <strong></strong></span>
+                    <span id="cards-remaining">Cards in Deck: <span>0</span></span>
+                </div>
+            </div>
+
+            <!-- Tokens Display -->
+            <div class="tokens-container">
+                <h3>Victory Tokens (First to <span id="tokens-needed">2</span> wins!)</h3>
+                <div id="tokens-display"></div>
+            </div>
+
+            <!-- Game Board -->
+            <div class="game-board">
+                <!-- Players Display -->
+                <div id="players-container"></div>
+
+                <!-- Current Player Action Area -->
+                <div id="action-area" class="action-area">
+                    <div id="turn-prompt" class="turn-prompt">
+                        <p>Your turn! Draw a card.</p>
+                        <button id="draw-card-btn" class="btn btn-primary">Draw Card</button>
+                    </div>
+
+                    <div id="card-choice" class="card-choice" style="display: none;">
+                        <p>Choose which card to play:</p>
+                        <div id="hand-cards" class="hand-cards"></div>
+                    </div>
+
+                    <div id="card-action" class="card-action" style="display: none;">
+                        <!-- Action-specific UI will appear here -->
+                    </div>
+                </div>
+
+                <!-- Eliminated Card Display -->
+                <div id="eliminated-card" class="eliminated-card">
+                    <h4>Set Aside Card (Face Down)</h4>
+                    <div class="card-back">?</div>
+                </div>
+            </div>
+
+            <!-- Game Log -->
+            <div class="game-log">
+                <h3>Game Log</h3>
+                <div id="log-messages"></div>
+            </div>
+        </div>
+
+        <!-- Modal for dialogs -->
+        <div id="modal" class="modal">
+            <div class="modal-content">
+                <h3 id="modal-title"></h3>
+                <p id="modal-message"></p>
+                <div id="modal-buttons"></div>
+            </div>
+        </div>
+    </div>
+
+    <script src="game.js"></script>
+</body>
+</html>

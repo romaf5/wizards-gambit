@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wizard's Gambit - Multiplayer Card Game</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div id="app">
+        <!-- Lobby Screen -->
+        <div id="lobby-screen" class="screen active">
+            <div class="lobby-container">
+                <h1>🧙‍♂️ Wizard's Gambit ✨</h1>
+                <p class="tagline">A Magical Strategy Card Game</p>
+
+                <div class="lobby-options">
+                    <div class="option-card">
+                        <h2>Create New Game</h2>
+                        <input type="text" id="create-name" placeholder="Your Name" maxlength="20">
+                        <button id="create-room-btn" class="btn btn-primary">Create Room</button>
+                    </div>
+
+                    <div class="option-card">
+                        <h2>Join Existing Game</h2>
+                        <input type="text" id="join-name" placeholder="Your Name" maxlength="20">
+                        <input type="text" id="room-code" placeholder="Room Code" maxlength="10">
+                        <button id="join-room-btn" class="btn btn-primary">Join Room</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Waiting Room Screen -->
+        <div id="waiting-screen" class="screen">
+            <div class="waiting-container">
+                <h1>Waiting Room</h1>
+                <div class="room-info">
+                    <h2>Room Code: <span id="room-code-display"></span></h2>
+                    <p>Share this code with your friends!</p>
+                </div>
+
+                <div class="players-waiting">
+                    <h3>Players (<span id="player-count">0</span>/6):</h3>
+                    <ul id="players-list"></ul>
+                </div>
+
+                <div id="host-controls" style="display: none;">
+                    <button id="start-game-btn" class="btn btn-primary">Start Game</button>
+                    <p class="hint">Need 2-6 players to start</p>
+                </div>
+
+                <button id="leave-room-btn" class="btn btn-secondary">Leave Room</button>
+            </div>
+        </div>
+
+        <!-- Game Screen -->
+        <div id="game-screen" class="screen">
+            <!-- Game Header -->
+            <div class="game-header">
+                <div class="header-left">
+                    <h2>Wizard's Gambit</h2>
+                    <div class="game-info">
+                        <span>Room: <strong id="room-display"></strong></span>
+                        <span>Round: <strong id="round-display">1</strong></span>
+                        <span>Deck: <strong id="deck-size">0</strong></span>
+                    </div>
+                </div>
+                <button id="quit-game-btn" class="btn btn-danger">Quit Game</button>
+            </div>
+
+            <!-- Tokens Display -->
+            <div class="tokens-container">
+                <h3>Victory Tokens (First to <span id="tokens-needed">2</span> wins!)</h3>
+                <div id="tokens-display"></div>
+            </div>
+
+            <!-- Leaderboard -->
+            <div class="leaderboard-container">
+                <h3>🏆 Leaderboard - Total Wins</h3>
+                <div id="leaderboard-display"></div>
+            </div>
+
+            <!-- Players Display -->
+            <div id="players-area">
+                <h3>Players</h3>
+                <div id="players-container"></div>
+            </div>
+
+            <!-- My Hand -->
+            <div id="my-hand-area">
+                <h3>Your Hand</h3>
+                <div id="my-hand"></div>
+            </div>
+
+            <!-- Card Action Modal -->
+            <div id="action-modal" class="modal" style="display: none;">
+                <div class="modal-content">
+                    <h3 id="action-title"></h3>
+                    <p id="action-description"></p>
+                    <div id="action-options"></div>
+                </div>
+            </div>
+
+            <!-- Round End Modal -->
+            <div id="round-end-modal" class="modal" style="display: none;">
+                <div class="modal-content">
+                    <h3>Round Complete!</h3>
+                    <p id="round-result"></p>
+                    <button id="next-round-btn" class="btn btn-primary">Next Round</button>
+                </div>
+            </div>
+
+            <!-- Game Over Modal -->
+            <div id="game-over-modal" class="modal" style="display: none;">
+                <div class="modal-content">
+                    <h3>🎉 Game Over! 🎉</h3>
+                    <p id="game-result"></p>
+                    <button id="play-again-btn" class="btn btn-primary">Play Again</button>
+                    <button id="leave-game-btn" class="btn btn-secondary">Leave Game</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="client.js"></script>
+</body>
+</html>
