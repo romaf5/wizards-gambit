@@ -2,6 +2,9 @@ const express = require('express');
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
+const { Knowledge, decisionFor, actionToMessage } = require('./bot/knowledge.js');
+const { chooseAction } = require('./bot/policy.js');
 
 const app = express();
 const server = http.createServer(app);
@@ -16,17 +19,17 @@ const clients = new Map(); // ws -> { playerId, playerName, roomId }
 
 // Card definitions - Fantasy Wizard Theme
 const CARDS = [
-    { value: 10, name: "Archmage Supreme", count: 1, emoji: "🧙‍♂️", action: "instant-elimination" },
-    { value: 9, name: "Spell Thief", count: 1, emoji: "🎭", action: "force-swap-archmage" },
-    { value: 8, name: "Mind Swap", count: 1, emoji: "🔄", action: "trade-hands" },
-    { value: 7, name: "Chaos Shuffle", count: 1, emoji: "🌀", action: "reshuffle-all" },
-    { value: 6, name: "Time Reversal", count: 1, emoji: "⏳", action: "look-eliminated" },
-    { value: 5, name: "Puppet Master", count: 2, emoji: "🎪", action: "force-play" },
-    { value: 4, name: "Magic Ward", count: 2, emoji: "🛡️", action: "protect" },
-    { value: 3, name: "Power Duel", count: 3, emoji: "⚔️", action: "compare" },
-    { value: 2, name: "Mystic Vision", count: 3, emoji: "👁️", action: "look-deck" },
-    { value: 1, name: "Mind Reader", count: 5, emoji: "💭", action: "guess" },
-    { value: 0, name: "Wild Magic", count: 1, emoji: "✨", action: "special-zero" }
+    { value: 10, name: "Archmage Supreme", count: 1, emoji: "🧙‍♂️", action: "instant-elimination", description: "Instant elimination if played!" },
+    { value: 9, name: "Spell Thief", count: 1, emoji: "🎭", action: "force-swap-archmage", description: "Swaps hands with whoever holds Archmage Supreme" },
+    { value: 8, name: "Mind Swap", count: 1, emoji: "🔄", action: "trade-hands", description: "Pick a player and trade hands with them" },
+    { value: 7, name: "Chaos Shuffle", count: 1, emoji: "🌀", action: "reshuffle-all", description: "All players put their cards back and draw new ones" },
+    { value: 6, name: "Time Reversal", count: 1, emoji: "⏳", action: "look-eliminated", description: "Look at the face-down card, may swap it with your hand" },
+    { value: 5, name: "Puppet Master", count: 2, emoji: "🎪", action: "force-play", description: "Force a player to play their card without its action" },
+    { value: 4, name: "Magic Ward", count: 2, emoji: "🛡️", action: "protect", description: "Your hand is protected until your next turn" },
+    { value: 3, name: "Power Duel", count: 3, emoji: "⚔️", action: "compare", description: "Compare cards with a player, lower is eliminated" },
+    { value: 2, name: "Mystic Vision", count: 3, emoji: "👁️", action: "look-deck", description: "Look at the top card, leave it or move it to the bottom" },
+    { value: 1, name: "Mind Reader", count: 5, emoji: "💭", action: "guess", description: "Guess another player's card (can't guess 1)" },
+    { value: 0, name: "Wild Magic", count: 1, emoji: "✨", action: "special-zero", description: "Beats Archmage Supreme at the end of the round, loses to all others" }
 ];
 
 function createDeck() {
@@ -46,16 +49,70 @@ function shuffleDeck(deck) {
     }
 }
 
-function createGame(roomId, hostName) {
+// Cards whose player has to pick an opponent
+const TARGETED_ACTIONS = ['guess', 'compare', 'trade-hands', 'force-play'];
+// Cards whose player has to make some choice before the turn can end
+const CHOICE_ACTIONS = [...TARGETED_ACTIONS, 'look-deck', 'look-eliminated'];
+
+const MAX_PLAYERS = 6;
+const MAX_NAME_LENGTH = 20;
+const BOT_NAMES = ['Grimalkin', 'Old Nettle', 'Hexley', 'Quillon', 'Vesper', 'Thistlewick']; // one per seat, in case people use some
+const BOT_DELAY_MS = Number(process.env.BOT_DELAY_MS ?? 2000); // time for people to follow a bot's move
+
+function cleanName(name, fallback) {
+    const cleaned = typeof name === 'string' ? name.trim().slice(0, MAX_NAME_LENGTH) : '';
+    return cleaned || fallback;
+}
+
+function createRoomId() {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let id;
+    do {
+        id = Array.from({ length: 5 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
+    } while (games.has(id));
+    return id;
+}
+
+// `id` is visible to the whole table; `token` is the secret needed to rejoin.
+function createPlayer(name, isBot = false) {
+    return {
+        id: crypto.randomUUID(),
+        token: crypto.randomUUID(),
+        name,
+        isBot,
+        tokens: 0,
+        totalWins: 0,
+        hand: null,
+        eliminated: false,
+        protected: false,
+        left: false,
+        playedCards: []
+    };
+}
+
+function sendError(ws, message) {
+    ws.send(JSON.stringify({ type: 'error', message }));
+}
+
+function tokensNeededFor(playerCount) {
+    return playerCount <= 3 ? 3 : 2;
+}
+
+function createGame(roomId) {
     return {
         roomId,
         hostId: null,
         players: [],
         deck: [],
         eliminatedCard: null,
+        removedFaceUp: [], // two-player games set two cards aside in the open
         currentPlayerIndex: 0,
         phase: 'lobby', // lobby, playing, round-end, game-over
         drawnCard: null,
+        // What the game is waiting for after a card was played, or null:
+        //   { action, playerId, card }                  - playerId has to choose
+        //   { action, playerId, waitingOn, accepted }   - protected players have to consent
+        pendingAction: null,
         tokensNeeded: 2,
         roundNumber: 1,
         playedCards: [],
@@ -65,8 +122,10 @@ function createGame(roomId, hostName) {
     };
 }
 
-function addLog(game, message) {
-    game.logs.push({ time: Date.now(), message });
+// `event` tells clients what to animate. Everyone receives it, so never put a hidden card in it;
+// `secret` { ids, message, event } replaces both for the players who may know more.
+function addLog(game, message, event, secret) {
+    game.logs.push({ time: Date.now(), message, event, secret });
     broadcast(game, { type: 'log', message });
 }
 
@@ -97,14 +156,36 @@ function broadcastGameState(game) {
             state: getGameState(game, player.id)
         });
     });
+    scheduleBot(game);
+}
+
+// If the table is waiting for a bot, let it answer after a short pause
+function scheduleBot(game) {
+    const waitingBot = () => game.players.findIndex((p, seat) => p.isBot && decisionFor(game, seat));
+    if (game.botTimer || waitingBot() === -1) return;
+
+    game.botTimer = setTimeout(() => {
+        game.botTimer = null;
+        const seat = waitingBot(); // someone may have left in the meantime
+        if (seat === -1 || games.get(game.roomId) !== game) return;
+        const { type, ...data } = actionToMessage(game, seat, chooseAction(game, seat));
+        GAME_MOVES[type](game, game.players[seat].id, data, message => {
+            console.error(`Bot move rejected: ${message}`);
+        });
+    }, BOT_DELAY_MS);
 }
 
 function getGameState(game, playerId) {
     // Return game state with hidden information
     const player = game.players.find(p => p.id === playerId);
+    const roundOver = game.phase === 'round-end' || game.phase === 'game-over';
+    const showdown = roundOver && game.players.filter(p => !p.eliminated).length > 1;
+    const roundWinner = roundOver && game.lastRoundWinner !== null ? game.players[game.lastRoundWinner] : null;
+    const pending = game.pendingAction;
 
     return {
         roomId: game.roomId,
+        hostId: game.hostId,
         phase: game.phase,
         roundNumber: game.roundNumber,
         tokensNeeded: game.tokensNeeded,
@@ -113,22 +194,33 @@ function getGameState(game, playerId) {
         players: game.players.map(p => ({
             id: p.id,
             name: p.name,
+            isBot: p.isBot,
             tokens: p.tokens,
             totalWins: p.totalWins,
             eliminated: p.eliminated,
             protected: p.protected,
             playedCards: p.playedCards,
-            hasCard: !!p.hand
+            hasCard: !!p.hand && !p.eliminated,
+            hand: showdown && !p.eliminated ? p.hand : null,
+            left: p.left
         })),
         myHand: player ? player.hand : null,
         myIndex: game.players.findIndex(p => p.id === playerId),
         drawnCard: (game.currentPlayerIndex === game.players.findIndex(p => p.id === playerId)) ? game.drawnCard : null,
-        logs: game.logs.slice(-50) // Last 50 logs
+        removedFaceUp: game.removedFaceUp,
+        roundWinnerId: roundWinner ? roundWinner.id : null,
+        waitingFor: pending && {
+            action: pending.action,
+            playerIds: pending.waitingOn || [pending.playerId]
+        },
+        awaitingMe: isAwaiting(game, playerId),
+        logs: game.logs.slice(-50).map(({ time, message, event, secret }) => // Last 50 logs
+            (secret?.ids.includes(playerId) ? { time, message: secret.message, event: secret.event } : { time, message, event }))
     };
 }
 
 function startRound(game) {
-    addLog(game, `=== Round ${game.roundNumber} Start ===`);
+    addLog(game, `=== Round ${game.roundNumber} Start ===`, { type: 'start' });
 
     // Reset players
     game.players.forEach(player => {
@@ -142,10 +234,12 @@ function startRound(game) {
     shuffleDeck(game.deck);
 
     // Remove cards based on player count
+    game.removedFaceUp = [];
     const playerCount = game.players.length;
     if (playerCount === 2) {
         const faceUp1 = game.deck.pop();
         const faceUp2 = game.deck.pop();
+        game.removedFaceUp = [faceUp1, faceUp2];
         game.eliminatedCard = game.deck.pop();
         addLog(game, `Removed face-up: ${faceUp1.name}, ${faceUp2.name}`);
     } else {
@@ -159,6 +253,9 @@ function startRound(game) {
     });
 
     game.playedCards = [];
+    game.pendingAction = null;
+    // Kept up to date with everything each player can deduce; the bots play from it
+    game.knowledge = new Knowledge(game.players.map(p => p.hand.value), game.deck.length);
 
     // Determine starting player
     if (game.lastRoundWinner !== null) {
@@ -175,21 +272,28 @@ function startRound(game) {
     game.phase = 'playing';
 
     // Automatically draw a card for the first player
-    if (game.deck.length > 0) {
-        game.drawnCard = game.deck.pop();
-        addLog(game, `${game.players[game.currentPlayerIndex].name} drew a card`);
-    } else {
-        game.drawnCard = null;
-    }
+    drawCard(game);
 
     // Notify all players
     broadcastGameState(game);
 }
 
+function drawCard(game) {
+    game.drawnCard = game.deck.pop();
+    game.knowledge.draw(game.currentPlayerIndex, game.drawnCard.value);
+    addLog(game, `${game.players[game.currentPlayerIndex].name} drew a card`, { type: 'draw', by: game.players[game.currentPlayerIndex].id });
+}
+
 function handlePlayCard(game, playerId, cardValue) {
+    if (game.phase !== 'playing') {
+        return { error: 'No round in progress' };
+    }
     const playerIndex = game.players.findIndex(p => p.id === playerId);
     if (playerIndex !== game.currentPlayerIndex) {
         return { error: 'Not your turn' };
+    }
+    if (game.pendingAction || !game.drawnCard) {
+        return { error: 'You already played a card this turn' };
     }
 
     const player = game.players[playerIndex];
@@ -198,31 +302,25 @@ function handlePlayCard(game, playerId, cardValue) {
     if (player.hand.value === cardValue) {
         cardToPlay = player.hand;
         cardToKeep = game.drawnCard;
-    } else if (game.drawnCard && game.drawnCard.value === cardValue) {
+    } else if (game.drawnCard.value === cardValue) {
         cardToPlay = game.drawnCard;
         cardToKeep = player.hand;
     } else {
         return { error: 'Invalid card' };
     }
 
+    game.knowledge.play(playerIndex, cardValue, player.hand.value, game.drawnCard.value);
     player.hand = cardToKeep;
     game.drawnCard = null;
 
-    addLog(game, `${player.name} played ${cardToPlay.name} ${cardToPlay.emoji}`);
+    addLog(game, `${player.name} played ${cardToPlay.name} ${cardToPlay.emoji}`,
+        { type: 'play', by: player.id, value: cardToPlay.value });
     player.playedCards.push(cardToPlay);
     game.playedCards.push({ player, card: cardToPlay });
 
-    // Handle Archmage Supreme instant elimination
     if (cardToPlay.value === 10) {
         player.eliminated = true;
         addLog(game, `${player.name} is ELIMINATED!`);
-
-        if (checkRoundEnd(game)) {
-            endRound(game);
-        } else {
-            nextTurn(game);
-        }
-        return { success: true, action: cardToPlay.action };
     }
 
     return { success: true, action: cardToPlay.action, card: cardToPlay };
@@ -231,6 +329,16 @@ function handlePlayCard(game, playerId, cardValue) {
 function checkRoundEnd(game) {
     const activePlayers = game.players.filter(p => !p.eliminated);
     return activePlayers.length === 1 || game.deck.length === 0;
+}
+
+// Every resolved card ends here: either the round is over or play moves on.
+function finishTurn(game) {
+    game.pendingAction = null;
+    if (checkRoundEnd(game)) {
+        endRound(game);
+    } else {
+        nextTurn(game);
+    }
 }
 
 function nextTurn(game) {
@@ -248,20 +356,13 @@ function nextTurn(game) {
     game.drawnCard = null;
 
     // Automatically draw a card for the next player
-    if (game.deck.length === 0) {
-        endRound(game);
-        return;
-    }
-
-    game.drawnCard = game.deck.pop();
-    addLog(game, `${game.players[nextIndex].name} drew a card`);
-
-    // Notify all players
-    broadcastGameState(game);
+    drawCard(game);
 }
 
 function endRound(game) {
     addLog(game, `=== Round ${game.roundNumber} End ===`);
+    game.pendingAction = null;
+    game.drawnCard = null;
 
     const activePlayers = game.players.filter(p => !p.eliminated);
     let roundWinners = [];
@@ -348,9 +449,6 @@ function endRound(game) {
         game.roundNumber++;
         game.phase = 'round-end';
     }
-
-    // Notify all players
-    broadcastGameState(game);
 }
 
 // WebSocket connection handling
@@ -367,39 +465,34 @@ wss.on('connection', (ws) => {
         }
     });
 
-    ws.on('close', () => {
-        const clientInfo = clients.get(ws);
-        if (clientInfo) {
-            console.log(`Client disconnected: ${clientInfo.playerName}`);
-
-            const game = games.get(clientInfo.roomId);
-            if (game) {
-                // Don't remove player, just log disconnection
-                // They can rejoin with their playerId
-                addLog(game, `${clientInfo.playerName} disconnected`);
-
-                // Clean up empty games after 5 minutes of no players
-                const hasConnectedPlayers = Array.from(clients.values()).some(
-                    c => c.roomId === clientInfo.roomId
-                );
-
-                if (!hasConnectedPlayers) {
-                    setTimeout(() => {
-                        const stillEmpty = !Array.from(clients.values()).some(
-                            c => c.roomId === clientInfo.roomId
-                        );
-                        if (stillEmpty) {
-                            console.log(`Cleaning up empty room: ${clientInfo.roomId}`);
-                            games.delete(clientInfo.roomId);
-                        }
-                    }, 5 * 60 * 1000); // 5 minutes
-                }
-            }
-
-            clients.delete(ws);
-        }
-    });
+    ws.on('close', () => handleClose(ws));
 });
+
+function handleClose(ws) {
+    const clientInfo = clients.get(ws);
+    if (!clientInfo) return;
+
+    console.log(`Client disconnected: ${clientInfo.playerName}`);
+    clients.delete(ws);
+
+    const { roomId } = clientInfo;
+    const game = games.get(roomId);
+    if (!game) return;
+
+    // Don't remove the player, they can rejoin with their token
+    addLog(game, `${clientInfo.playerName} disconnected`);
+
+    // Clean up empty games after 5 minutes of no players
+    const isEmpty = () => !Array.from(clients.values()).some(c => c.roomId === roomId);
+    if (isEmpty()) {
+        setTimeout(() => {
+            if (isEmpty()) {
+                console.log(`Cleaning up empty room: ${roomId}`);
+                games.delete(roomId);
+            }
+        }, 5 * 60 * 1000).unref?.(); // never keeps the process alive by itself
+    }
+}
 
 function handleMessage(ws, message) {
     const { type, ...data } = message;
@@ -414,20 +507,25 @@ function handleMessage(ws, message) {
         case 'rejoin-room':
             handleRejoinRoom(ws, data);
             break;
+        case 'leave-room':
+            handleLeaveRoom(ws);
+            break;
         case 'start-game':
             handleStartGame(ws, data);
             break;
         case 'play-card':
-            handlePlayCardMessage(ws, data);
-            break;
         case 'card-action':
-            handleCardAction(ws, data);
+        case 'protection-response':
+            handleGameMove(ws, type, data);
+            break;
+        case 'add-bot':
+            handleAddBot(ws);
+            break;
+        case 'remove-bot':
+            handleRemoveBot(ws, data);
             break;
         case 'next-round':
             handleNextRound(ws, data);
-            break;
-        case 'protection-response':
-            handleProtectionResponse(ws, data);
             break;
         default:
             ws.send(JSON.stringify({ type: 'error', message: 'Unknown message type' }));
@@ -435,22 +533,13 @@ function handleMessage(ws, message) {
 }
 
 function handleCreateRoom(ws, data) {
-    const roomId = Math.random().toString(36).substring(7).toUpperCase();
-    const playerId = Math.random().toString(36).substring(7);
-    const playerName = data.playerName || 'Player';
+    const roomId = createRoomId();
+    const player = createPlayer(cleanName(data.playerName, 'Player'));
+    const { id: playerId, name: playerName, token } = player;
 
-    const game = createGame(roomId, playerName);
+    const game = createGame(roomId);
     game.hostId = playerId;
-    game.players.push({
-        id: playerId,
-        name: playerName,
-        tokens: 0,
-        totalWins: 0,
-        hand: null,
-        eliminated: false,
-        protected: false,
-        playedCards: []
-    });
+    game.players.push(player);
 
     games.set(roomId, game);
     clients.set(ws, { playerId, playerName, roomId });
@@ -459,6 +548,7 @@ function handleCreateRoom(ws, data) {
         type: 'room-created',
         roomId,
         playerId,
+        token,
         isHost: true
     }));
 
@@ -469,7 +559,7 @@ function handleCreateRoom(ws, data) {
 }
 
 function handleJoinRoom(ws, data) {
-    const { roomId, playerName } = data;
+    const { roomId } = data;
     const game = games.get(roomId);
 
     if (!game) {
@@ -482,22 +572,14 @@ function handleJoinRoom(ws, data) {
         return;
     }
 
-    if (game.players.length >= 6) {
+    if (game.players.length >= MAX_PLAYERS) {
         ws.send(JSON.stringify({ type: 'error', message: 'Room is full' }));
         return;
     }
 
-    const playerId = Math.random().toString(36).substring(7);
-    game.players.push({
-        id: playerId,
-        name: playerName || `Player ${game.players.length + 1}`,
-        tokens: 0,
-        totalWins: 0,
-        hand: null,
-        eliminated: false,
-        protected: false,
-        playedCards: []
-    });
+    const player = createPlayer(cleanName(data.playerName, `Player ${game.players.length + 1}`));
+    const { id: playerId, name: playerName, token } = player;
+    game.players.push(player);
 
     clients.set(ws, { playerId, playerName, roomId });
 
@@ -505,6 +587,7 @@ function handleJoinRoom(ws, data) {
         type: 'room-joined',
         roomId,
         playerId,
+        token,
         isHost: game.hostId === playerId
     }));
 
@@ -515,35 +598,128 @@ function handleJoinRoom(ws, data) {
 }
 
 function handleRejoinRoom(ws, data) {
-    const { roomId, playerId, playerName } = data;
+    const { roomId, playerId, token } = data;
     const game = games.get(roomId);
+    const player = game && game.players.find(p => p.id === playerId && !p.left);
 
-    if (!game) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Room not found' }));
-        return;
-    }
-
-    // Check if player exists in the game
-    const player = game.players.find(p => p.id === playerId);
-
-    if (!player) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Player not found in this room' }));
+    if (!player || player.token !== token) {
+        ws.send(JSON.stringify({
+            type: 'rejoin-failed',
+            message: 'That game is no longer available'
+        }));
         return;
     }
 
     // Update the client connection
+    const playerName = player.name;
     clients.set(ws, { playerId, playerName, roomId });
 
     ws.send(JSON.stringify({
         type: 'room-rejoined',
         roomId,
         playerId,
+        token,
         isHost: game.hostId === playerId
     }));
 
     addLog(game, `${playerName} reconnected`);
 
-    // Send current game state
+    // Send current game state, and any question this player still has to answer
+    broadcastGameState(game);
+    sendPrompt(game, playerId);
+}
+
+function handleLeaveRoom(ws) {
+    const clientInfo = clients.get(ws);
+    if (!clientInfo) return;
+    clients.delete(ws);
+
+    const game = games.get(clientInfo.roomId);
+    const player = game && game.players.find(p => p.id === clientInfo.playerId);
+    if (!player) return;
+
+    // Mid-game the seat stays (eliminated) so indices hold until the next round
+    player.left = true;
+    if (game.phase === 'lobby') {
+        removeDepartedPlayers(game);
+    }
+
+    const remaining = game.players.filter(p => !p.left && !p.isBot);
+    if (remaining.length === 0) {
+        games.delete(game.roomId);
+        return;
+    }
+    if (game.hostId === player.id) {
+        game.hostId = remaining[0].id;
+    }
+    addLog(game, `${player.name} left the game`);
+
+    if (game.phase === 'playing' && !player.eliminated) {
+        withdrawFromRound(game, player);
+    }
+    broadcastGameState(game);
+}
+
+function withdrawFromRound(game, player) {
+    player.eliminated = true;
+    const pending = game.pendingAction;
+
+    if (game.players.filter(p => !p.eliminated).length === 1) {
+        endRound(game);
+    } else if (game.players[game.currentPlayerIndex] === player) {
+        finishTurn(game);
+    } else if (pending && pending.waitingOn) {
+        if (pending.waitingOn.includes(player.id)) {
+            recordConsent(game, player, false);
+        }
+    } else if (pending && TARGETED_ACTIONS.includes(pending.action) &&
+               eligibleTargets(game, pending.playerId, pending.action).length === 0) {
+        addLog(game, 'There are no eligible targets left!');
+        finishTurn(game);
+    }
+}
+
+function removeDepartedPlayers(game) {
+    const idAt = index => index === null ? null : game.players[index].id;
+    const roundWinnerId = idAt(game.lastRoundWinner);
+    const gameWinnerId = idAt(game.lastGameWinner);
+
+    game.players = game.players.filter(p => !p.left);
+
+    const indexOf = id => {
+        const index = game.players.findIndex(p => p.id === id);
+        return index === -1 ? null : index;
+    };
+    game.lastRoundWinner = indexOf(roundWinnerId);
+    game.lastGameWinner = indexOf(gameWinnerId);
+}
+
+// The game, if this socket belongs to its host and it has not started yet
+function lobbyOfHost(ws) {
+    const clientInfo = clients.get(ws);
+    const game = clientInfo && games.get(clientInfo.roomId);
+    return game && game.hostId === clientInfo.playerId && game.phase === 'lobby' ? game : null;
+}
+
+function handleAddBot(ws) {
+    const game = lobbyOfHost(ws);
+    if (!game || game.players.length >= MAX_PLAYERS) return;
+
+    const name = BOT_NAMES.find(n => !game.players.some(p => p.name === n));
+    game.players.push(createPlayer(name, true));
+    addLog(game, `${name} joined the game`);
+    broadcastGameState(game);
+}
+
+function handleRemoveBot(ws, data) {
+    const game = lobbyOfHost(ws);
+    if (!game) return;
+
+    const bot = game.players.find(p => p.isBot && p.id === data.playerId);
+    if (!bot) return;
+
+    bot.left = true;
+    removeDepartedPlayers(game);
     broadcastGameState(game);
 }
 
@@ -559,320 +735,274 @@ function handleStartGame(ws, data) {
         return;
     }
 
+    if (game.phase !== 'lobby') {
+        sendError(ws, 'Game already started');
+        return;
+    }
+
     if (game.players.length < 2) {
         ws.send(JSON.stringify({ type: 'error', message: 'Need at least 2 players' }));
         return;
     }
 
-    game.tokensNeeded = game.players.length <= 3 ? 3 : 2;
+    game.tokensNeeded = tokensNeededFor(game.players.length);
     startRound(game);
 }
 
-function handlePlayCardMessage(ws, data) {
+// Moves shared by people and bots: (game, playerId, data, reject)
+const GAME_MOVES = {
+    'play-card': playCard,
+    'card-action': takeCardAction,
+    'protection-response': answerConsent
+};
+
+function handleGameMove(ws, type, data) {
     const clientInfo = clients.get(ws);
     if (!clientInfo) return;
 
     const game = games.get(clientInfo.roomId);
     if (!game) return;
 
-    const result = handlePlayCard(game, clientInfo.playerId, data.cardValue);
+    GAME_MOVES[type](game, clientInfo.playerId, data, message => sendError(ws, message));
+}
 
+function playCard(game, playerId, data, reject) {
+    const result = handlePlayCard(game, playerId, data.cardValue);
     if (result.error) {
-        ws.send(JSON.stringify({ type: 'error', message: result.error }));
+        reject(result.error);
         return;
     }
 
-    // Handle actions that need immediate server response
-    if (result.action === 'look-deck') {
-        // Send top card to player
-        if (game.deck.length > 0) {
-            const topCard = game.deck[game.deck.length - 1];
-            ws.send(JSON.stringify({
-                type: 'card-action-required',
-                action: result.action,
-                card: result.card,
-                topCard: topCard
-            }));
-        } else {
-            addLog(game, `Deck is empty! Nothing happens.`);
-            if (!checkRoundEnd(game)) {
-                nextTurn(game);
-            }
-            broadcastGameState(game);
-        }
-        return;
-    } else if (result.action === 'look-eliminated') {
-        // Send eliminated card to player
-        ws.send(JSON.stringify({
-            type: 'card-action-required',
-            action: result.action,
-            card: result.card,
-            eliminatedCard: game.eliminatedCard
-        }));
-        return;
-    }
-
-    // Handle automatic actions
-    const player = game.players.find(p => p.id === clientInfo.playerId);
-
-    if (result.action === 'protect') {
-        player.protected = true;
-        addLog(game, `${player.name} is protected until their next turn`);
-        if (!checkRoundEnd(game)) {
-            nextTurn(game);
-        }
-    } else if (result.action === 'reshuffle-all') {
-        // Check if there are any protected players
-        const protectedPlayers = game.players.filter(p => !p.eliminated && p.protected);
-
-        if (protectedPlayers.length > 0) {
-            // Ask each protected player if they want to participate
-            addLog(game, `${player.name} played Chaos Shuffle - asking protected players if they want to shuffle`);
-            game.pendingAction = {
-                type: 'reshuffle-all',
-                playerId: clientInfo.playerId,
-                responses: [],
-                protectedPlayers: protectedPlayers.map(p => p.id)
-            };
-
-            protectedPlayers.forEach(p => {
-                sendToPlayer(game, p.id, {
-                    type: 'protection-choice',
-                    action: 'reshuffle-all',
-                    fromPlayer: player.name,
-                    fromPlayerId: clientInfo.playerId
-                });
-            });
-            broadcastGameState(game);
-            return;
-        }
-
-        // Collect all cards from players, shuffle deck, redistribute
-        game.players.forEach(p => {
-            if (!p.eliminated && p.hand) {
-                game.deck.push(p.hand);
-                p.hand = null;
-                p.protected = false;
-            }
-        });
-        shuffleDeck(game.deck);
-        game.players.forEach(p => {
-            if (!p.eliminated && game.deck.length > 0) {
-                p.hand = game.deck.pop();
-            }
-        });
-        addLog(game, `${player.name} reshuffled all hands back into the deck!`);
-        if (!checkRoundEnd(game)) {
-            nextTurn(game);
-        }
-    } else if (result.action === 'force-swap-archmage') {
-        // Find player with Archmage Supreme and swap hands
-        const archmagePlayer = game.players.find(p => !p.eliminated && p.hand && p.hand.value === 10);
-        if (archmagePlayer) {
-            const temp = player.hand;
-            player.hand = archmagePlayer.hand;
-            archmagePlayer.hand = temp;
-            addLog(game, `${player.name} swapped hands with ${archmagePlayer.name} who had the Archmage Supreme!`);
-        } else {
-            addLog(game, `${player.name} tried to swap with Archmage Supreme holder, but no one has it!`);
-        }
-        if (!checkRoundEnd(game)) {
-            nextTurn(game);
-        }
-    } else if (result.action === 'special-zero') {
-        // Wild Magic - no special action, just worth 11 if Archmage Supreme is in play
-        addLog(game, `${player.name} played Wild Magic - worth 11 if Archmage Supreme is in play at round end!`);
-        if (!checkRoundEnd(game)) {
-            nextTurn(game);
-        }
-    } else if (result.action &&
-               result.action !== 'instant-elimination') {
-        // Check if there are eligible targets for this action
-        // Protected players can still be targeted by trade-hands (swap)
-        let eligiblePlayers;
-        if (result.action === 'trade-hands') {
-            // Trade-hands can target protected players
-            eligiblePlayers = game.players.filter(p =>
-                p.id !== clientInfo.playerId && !p.eliminated
-            );
-        } else {
-            // Other actions cannot target protected players
-            eligiblePlayers = game.players.filter(p =>
-                p.id !== clientInfo.playerId && !p.eliminated && !p.protected
-            );
-        }
-
-        if ((result.action === 'guess' || result.action === 'compare' ||
-             result.action === 'trade-hands' || result.action === 'force-play')
-            && eligiblePlayers.length === 0) {
-            // No eligible targets, skip action
-            addLog(game, `${player.name} played ${result.card.name} but there are no eligible targets!`);
-            if (!checkRoundEnd(game)) {
-                nextTurn(game);
-            }
-        } else {
-            // Card requires additional action from player
-            ws.send(JSON.stringify({
-                type: 'card-action-required',
-                action: result.action,
-                card: result.card
-            }));
-        }
-    } else {
-        // No action needed, move to next turn
-        if (!checkRoundEnd(game)) {
-            nextTurn(game);
-        }
-    }
-
-    // Notify all players
+    const player = game.players[game.currentPlayerIndex];
+    resolvePlayedCard(game, player, result.card);
     broadcastGameState(game);
 }
 
-function handleCardAction(ws, data) {
-    const clientInfo = clients.get(ws);
-    if (!clientInfo) return;
+function eligibleTargets(game, playerId, action) {
+    // Protected players can still be asked to trade hands; they may decline
+    return game.players.filter(p =>
+        p.id !== playerId && !p.eliminated && (action === 'trade-hands' || !p.protected)
+    );
+}
 
-    const game = games.get(clientInfo.roomId);
-    if (!game) return;
+// Resolves the card, or records in game.pendingAction what has to be decided first
+function resolvePlayedCard(game, player, card) {
+    const { action } = card;
+
+    if (action === 'look-deck' && game.deck.length === 0) {
+        addLog(game, `Deck is empty! Nothing happens.`);
+    } else if (TARGETED_ACTIONS.includes(action) &&
+               eligibleTargets(game, player.id, action).length === 0) {
+        addLog(game, `${player.name} played ${card.name} but there are no eligible targets!`);
+    } else if (CHOICE_ACTIONS.includes(action)) {
+        game.pendingAction = { action, playerId: player.id, card };
+        const seat = game.players.indexOf(player);
+        if (action === 'look-deck') game.knowledge.peekTop(seat, game.deck[game.deck.length - 1].value);
+        if (action === 'look-eliminated') game.knowledge.peekFaceDown(seat, game.eliminatedCard.value);
+        sendPrompt(game, player.id);
+        return;
+    } else if (action === 'protect') {
+        player.protected = true;
+        addLog(game, `${player.name} is protected until their next turn`, { type: 'ward', by: player.id });
+    } else if (action === 'reshuffle-all') {
+        const protectedPlayers = game.players.filter(p => !p.eliminated && p.protected);
+        if (protectedPlayers.length > 0) {
+            addLog(game, `${player.name} played Chaos Shuffle - asking protected players if they want to shuffle`);
+            askForConsent(game, action, player, protectedPlayers);
+            return;
+        }
+        reshuffleHands(game, []);
+    } else if (action === 'force-swap-archmage') {
+        const archmagePlayer = game.players.find(p =>
+            p !== player && !p.eliminated && p.hand.value === 10
+        );
+        if (archmagePlayer) {
+            swapHands(game, player, archmagePlayer);
+            game.knowledge.reveal(game.players.indexOf(player), 10);
+            game.knowledge.note({ target: game.players.indexOf(archmagePlayer), worked: true });
+            addLog(game, `${player.name} swapped hands with ${archmagePlayer.name} who had the Archmage Supreme!`,
+                { type: 'steal', by: player.id, target: archmagePlayer.id });
+        } else {
+            addLog(game, `No other player has the Archmage Supreme!`);
+            game.players.forEach((p, seat) => {
+                if (p !== player && !p.eliminated) game.knowledge.ruleOut(seat, 10);
+            });
+        }
+    } else if (action === 'special-zero') {
+        addLog(game, `Wild Magic has no immediate effect`);
+    }
+
+    finishTurn(game);
+}
+
+function swapHands(game, a, b) {
+    [a.hand, b.hand] = [b.hand, a.hand];
+    game.knowledge.swap(game.players.indexOf(a), game.players.indexOf(b), a.hand.value, b.hand.value);
+}
+
+function askForConsent(game, action, fromPlayer, protectedPlayers) {
+    game.pendingAction = {
+        action,
+        playerId: fromPlayer.id,
+        waitingOn: protectedPlayers.map(p => p.id),
+        accepted: []
+    };
+    protectedPlayers.forEach(p => sendPrompt(game, p.id));
+}
+
+function isAwaiting(game, playerId) {
+    const pending = game.pendingAction;
+    if (!pending) return false;
+    return pending.waitingOn ? pending.waitingOn.includes(playerId) : pending.playerId === playerId;
+}
+
+// Sends playerId the question the game is waiting for them to answer, if any
+function sendPrompt(game, playerId) {
+    if (!isAwaiting(game, playerId)) return;
+
+    const pending = game.pendingAction;
+    if (pending.waitingOn) {
+        sendToPlayer(game, playerId, {
+            type: 'protection-choice',
+            action: pending.action,
+            fromPlayer: game.players.find(p => p.id === pending.playerId).name,
+            fromPlayerId: pending.playerId
+        });
+    } else {
+        const prompt = { type: 'card-action-required', action: pending.action, card: pending.card };
+        if (pending.action === 'look-deck') {
+            prompt.topCard = game.deck[game.deck.length - 1];
+        } else if (pending.action === 'look-eliminated') {
+            prompt.eliminatedCard = game.eliminatedCard;
+        }
+        sendToPlayer(game, playerId, prompt);
+    }
+}
+
+function takeCardAction(game, playerId, data, reject) {
+    const pending = game.pendingAction;
+    if (!pending || pending.waitingOn || pending.playerId !== playerId ||
+        pending.action !== data.action) {
+        reject('That action is not available right now');
+        return;
+    }
 
     const { action, targetPlayerId, value, placement, swap } = data;
-    const playerIndex = game.players.findIndex(p => p.id === clientInfo.playerId);
-    const player = game.players[playerIndex];
+    const player = game.players[game.currentPlayerIndex];
+    const target = eligibleTargets(game, player.id, action).find(p => p.id === targetPlayerId);
+    const { knowledge } = game;
+    const targetSeat = game.players.indexOf(target);
+
+    if (TARGETED_ACTIONS.includes(action) && !target) {
+        reject('Invalid target');
+        sendPrompt(game, player.id);
+        return;
+    }
+    if (action === 'guess' && (value === 1 || !CARDS.some(c => c.value === value))) {
+        reject('Invalid guess');
+        sendPrompt(game, player.id);
+        return;
+    }
+
+    if (target) knowledge.note({ target: targetSeat });
 
     switch (action) {
         case 'guess':
-            const targetPlayer = game.players.find(p => p.id === targetPlayerId);
-            if (targetPlayer && targetPlayer.hand.value === value) {
-                targetPlayer.eliminated = true;
-                addLog(game, `${player.name} guessed ${value} - CORRECT! ${targetPlayer.name} is ELIMINATED!`);
+            knowledge.note({ value, worked: target.hand.value === value });
+            if (target.hand.value === value) {
+                target.eliminated = true;
+                knowledge.reveal(targetSeat, value);
+                addLog(game, `${player.name} guessed ${value} - CORRECT! ${target.name} is ELIMINATED!`,
+                    { type: 'guess', by: player.id, target: target.id, value, hit: true });
             } else {
-                addLog(game, `${player.name} guessed ${value} - WRONG!`);
+                knowledge.ruleOut(targetSeat, value);
+                addLog(game, `${player.name} guessed that ${target.name} has ${value} - WRONG!`,
+                    { type: 'guess', by: player.id, target: target.id, value, hit: false });
             }
             break;
 
         case 'look-deck':
-            // Move top card based on player choice
-            if (placement === 'bottom' && game.deck.length > 0) {
-                const card = game.deck.pop();
-                game.deck.unshift(card);
-                addLog(game, `${player.name} moved the top card to the bottom`);
+            if (placement === 'bottom') {
+                game.deck.unshift(game.deck.pop());
+                knowledge.topToBottom();
+                knowledge.note({ worked: true });
+                addLog(game, `${player.name} moved the top card to the bottom`, { type: 'peek', by: player.id, moved: true });
             } else {
-                addLog(game, `${player.name} left the top card on top`);
+                addLog(game, `${player.name} left the top card on top`, { type: 'peek', by: player.id, moved: false });
             }
             break;
 
         case 'look-eliminated':
-            // Swap with eliminated card if chosen
             if (swap === true) {
-                const temp = player.hand;
-                player.hand = game.eliminatedCard;
-                game.eliminatedCard = temp;
-                addLog(game, `${player.name} swapped with the eliminated card (${game.eliminatedCard.name})`);
+                [player.hand, game.eliminatedCard] = [game.eliminatedCard, player.hand];
+                knowledge.swapFaceDown(game.currentPlayerIndex, player.hand.value, game.eliminatedCard.value);
+                knowledge.note({ worked: true });
+                addLog(game, `${player.name} swapped with the face-down card`, { type: 'reversal', by: player.id, moved: true });
             } else {
                 addLog(game, `${player.name} kept their card`);
             }
             break;
 
-        case 'compare':
-            const compareTarget = game.players.find(p => p.id === targetPlayerId);
-            if (compareTarget) {
-                // If target is protected, ask them if they want to participate
-                if (compareTarget.protected && !data.targetAccepted) {
-                    // Send confirmation request to the protected player
-                    sendToPlayer(game, targetPlayerId, {
-                        type: 'protection-choice',
-                        action: 'compare',
-                        fromPlayer: player.name,
-                        fromPlayerId: clientInfo.playerId
-                    });
-                    addLog(game, `${player.name} wants to compare cards with ${compareTarget.name} (protected)`);
-                    // Store pending action
-                    game.pendingAction = {
-                        type: 'compare',
-                        playerId: clientInfo.playerId,
-                        targetPlayerId: targetPlayerId
-                    };
-                    broadcastGameState(game);
-                    return;
-                }
+        case 'compare': {
+            const playerValue = player.hand.value;
+            const targetValue = target.hand.value;
+            const loser = playerValue === targetValue ? null : playerValue < targetValue ? player : target;
+            knowledge.duel(game.currentPlayerIndex, targetSeat, playerValue, targetValue);
+            // The duellists see both cards, everyone else only the one that lost
+            const event = { type: 'duel', by: player.id, target: target.id, loser: loser && loser.id };
+            addLog(game, `${player.name} duels ${target.name}`,
+                { ...event, values: [loser === player ? playerValue : null, loser === target ? targetValue : null] },
+                {
+                    ids: [player.id, target.id],
+                    message: `${player.name} (${playerValue}) vs ${target.name} (${targetValue})`,
+                    event: { ...event, values: [playerValue, targetValue] }
+                });
 
-                const currentValue = player.hand.value;
-                const targetValue = compareTarget.hand.value;
-
-                addLog(game, `${player.name} (${currentValue}) vs ${compareTarget.name} (${targetValue})`);
-
-                if (currentValue < targetValue) {
-                    player.eliminated = true;
-                    addLog(game, `${player.name} had the lower card and is ELIMINATED!`);
-                } else if (targetValue < currentValue) {
-                    compareTarget.eliminated = true;
-                    addLog(game, `${compareTarget.name} had the lower card and is ELIMINATED!`);
-                } else {
-                    addLog(game, `Tie! Nothing happens.`);
-                }
+            if (!loser) {
+                addLog(game, `Tie! Nothing happens.`);
+            } else {
+                loser.eliminated = true;
+                addLog(game, `${loser.name} had the lower card (${loser.hand.value}) and is ELIMINATED!`);
             }
             break;
+        }
 
         case 'trade-hands':
-            const tradeTarget = game.players.find(p => p.id === targetPlayerId);
-            if (tradeTarget) {
-                // If target is protected, ask them if they want to participate
-                if (tradeTarget.protected && !data.targetAccepted) {
-                    // Send confirmation request to the protected player
-                    sendToPlayer(game, targetPlayerId, {
-                        type: 'protection-choice',
-                        action: 'trade-hands',
-                        fromPlayer: player.name,
-                        fromPlayerId: clientInfo.playerId
-                    });
-                    addLog(game, `${player.name} wants to trade hands with ${tradeTarget.name} (protected)`);
-                    // Store pending action
-                    game.pendingAction = {
-                        type: 'trade-hands',
-                        playerId: clientInfo.playerId,
-                        targetPlayerId: targetPlayerId
-                    };
-                    broadcastGameState(game);
-                    return;
-                }
-
-                const temp = player.hand;
-                player.hand = tradeTarget.hand;
-                tradeTarget.hand = temp;
-                addLog(game, `${player.name} traded hands with ${tradeTarget.name}`);
+            if (target.protected) {
+                addLog(game, `${player.name} wants to trade hands with ${target.name} (protected)`);
+                askForConsent(game, action, player, [target]);
+                broadcastGameState(game);
+                return;
             }
+            swapHands(game, player, target);
+            knowledge.note({ worked: true });
+            addLog(game, `${player.name} traded hands with ${target.name}`, { type: 'trade', by: player.id, target: target.id });
             break;
 
-        case 'force-play':
-            const forceTarget = game.players.find(p => p.id === targetPlayerId);
-            if (forceTarget) {
-                const forcedCard = forceTarget.hand;
-                addLog(game, `${forceTarget.name} was forced to play ${forcedCard.name} ${forcedCard.emoji} (no action!)`);
-                forceTarget.playedCards.push(forcedCard);
-                game.playedCards.push({ player: forceTarget, card: forcedCard });
+        case 'force-play': {
+            const forcedCard = target.hand;
+            knowledge.note({ value: forcedCard.value });
+            addLog(game, `${target.name} was forced to play ${forcedCard.name} ${forcedCard.emoji} (no action!)`,
+                { type: 'forced', by: player.id, target: target.id, value: forcedCard.value });
+            target.playedCards.push(forcedCard);
+            game.playedCards.push({ player: target, card: forcedCard });
 
-                // Check if Archmage Supreme
-                if (forcedCard.value === 10) {
-                    forceTarget.eliminated = true;
-                    addLog(game, `${forceTarget.name} was forced to play Archmage Supreme and is ELIMINATED!`);
-                }
-
-                // Draw new card for target
-                if (game.deck.length > 0 && !forceTarget.eliminated) {
-                    forceTarget.hand = game.deck.pop();
-                    addLog(game, `${forceTarget.name} drew a new card`);
-                }
+            if (forcedCard.value === 10) {
+                target.eliminated = true;
+                addLog(game, `${target.name} was forced to play Archmage Supreme and is ELIMINATED!`);
+            } else if (game.deck.length > 0) {
+                target.hand = game.deck.pop();
+                knowledge.replaceHand(targetSeat, target.hand.value);
+                addLog(game, `${target.name} drew a new card`, { type: 'draw', by: target.id });
+            } else {
+                // Nothing left to draw: the card counts as played but stays in hand
+                knowledge.reveal(targetSeat, forcedCard.value);
             }
             break;
+        }
     }
 
-    if (checkRoundEnd(game)) {
-        endRound(game);
-    } else {
-        nextTurn(game);
-    }
-
+    finishTurn(game);
     broadcastGameState(game);
 }
 
@@ -883,9 +1013,17 @@ function handleNextRound(ws, data) {
     const game = games.get(clientInfo.roomId);
     if (!game) return;
 
-    if (game.phase === 'round-end') {
-        startRound(game);
-    } else if (game.phase === 'game-over') {
+    if (game.phase !== 'round-end' && game.phase !== 'game-over') return;
+
+    if (game.phase === 'round-end' && game.hostId !== clientInfo.playerId) {
+        sendError(ws, 'Only host can start the next round');
+        return;
+    }
+
+    removeDepartedPlayers(game);
+    const backToLobby = game.players.length < 2;
+
+    if (game.phase === 'game-over' || backToLobby) {
         // Reset for new game
         game.players.forEach(p => {
             p.tokens = 0;
@@ -895,116 +1033,72 @@ function handleNextRound(ws, data) {
         });
         game.roundNumber = 1;
         game.lastRoundWinner = null;
+        game.tokensNeeded = tokensNeededFor(game.players.length);
+    }
+
+    if (backToLobby) {
+        game.phase = 'lobby';
+        addLog(game, 'Not enough players - waiting for others to join');
+        broadcastGameState(game);
+    } else {
         startRound(game);
     }
 }
 
-function handleProtectionResponse(ws, data) {
-    const clientInfo = clients.get(ws);
-    if (!clientInfo) return;
+function reshuffleHands(game, consentingIds) {
+    const participants = game.players.filter(p =>
+        !p.eliminated && (!p.protected || consentingIds.includes(p.id))
+    );
+    participants.forEach(p => {
+        game.deck.push(p.hand);
+        p.protected = false;
+    });
+    shuffleDeck(game.deck);
+    participants.forEach(p => {
+        p.hand = game.deck.pop();
+    });
+    game.knowledge.reshuffle(participants.map(p => [game.players.indexOf(p), p.hand.value]), game.deck.length);
+    addLog(game, `Hands were shuffled back into the deck and redrawn!`,
+        { type: 'shuffle', seats: participants.map(p => p.id) });
+}
 
-    const game = games.get(clientInfo.roomId);
-    if (!game || !game.pendingAction) return;
+function answerConsent(game, playerId, data) {
+    const pending = game.pendingAction;
+    if (!pending || !pending.waitingOn || !pending.waitingOn.includes(playerId)) return;
 
-    const { accepted } = data;
-    const player = game.players.find(p => p.id === clientInfo.playerId);
+    const player = game.players.find(p => p.id === playerId);
+    recordConsent(game, player, data.accepted === true);
+    broadcastGameState(game);
+}
 
-    if (game.pendingAction.type === 'reshuffle-all') {
-        // Handle reshuffle-all responses
-        game.pendingAction.responses.push({
-            playerId: clientInfo.playerId,
-            accepted
-        });
-
-        addLog(game, `${player.name} ${accepted ? 'agreed' : 'declined'} to participate in the shuffle`);
-
-        // Check if all protected players have responded
-        if (game.pendingAction.responses.length === game.pendingAction.protectedPlayers.length) {
-            // Execute reshuffle with only participating players
-            const participatingIds = game.pendingAction.responses
-                .filter(r => r.accepted)
-                .map(r => r.playerId);
-
-            game.players.forEach(p => {
-                if (!p.eliminated && p.hand) {
-                    // Include non-protected players and protected players who accepted
-                    if (!p.protected || participatingIds.includes(p.id)) {
-                        game.deck.push(p.hand);
-                        p.hand = null;
-                        if (p.protected && participatingIds.includes(p.id)) {
-                            p.protected = false; // Remove protection if they participated
-                        }
-                    }
-                }
-            });
-
-            shuffleDeck(game.deck);
-
-            game.players.forEach(p => {
-                if (!p.eliminated && !p.hand && game.deck.length > 0) {
-                    p.hand = game.deck.pop();
-                }
-            });
-
-            addLog(game, `Reshuffle complete!`);
-            game.pendingAction = null;
-
-            if (!checkRoundEnd(game)) {
-                nextTurn(game);
-            }
-            broadcastGameState(game);
-        } else {
-            // Still waiting for more responses
-            broadcastGameState(game);
-        }
-    } else if (game.pendingAction.type === 'compare' || game.pendingAction.type === 'trade-hands') {
-        // Handle trade-hands or compare response
-        const targetPlayer = player;
-        const sourcePlayer = game.players.find(p => p.id === game.pendingAction.playerId);
-
-        if (accepted) {
-            addLog(game, `${targetPlayer.name} accepted the ${game.pendingAction.type === 'trade-hands' ? 'trade' : 'comparison'}`);
-
-            if (game.pendingAction.type === 'trade-hands') {
-                // Execute trade
-                const temp = sourcePlayer.hand;
-                sourcePlayer.hand = targetPlayer.hand;
-                targetPlayer.hand = temp;
-                addLog(game, `${sourcePlayer.name} traded hands with ${targetPlayer.name}`);
-            } else if (game.pendingAction.type === 'compare') {
-                // Execute comparison
-                const sourceValue = sourcePlayer.hand.value;
-                const targetValue = targetPlayer.hand.value;
-
-                addLog(game, `${sourcePlayer.name} (${sourceValue}) vs ${targetPlayer.name} (${targetValue})`);
-
-                if (sourceValue < targetValue) {
-                    sourcePlayer.eliminated = true;
-                    addLog(game, `${sourcePlayer.name} had the lower card and is ELIMINATED!`);
-                } else if (targetValue < sourceValue) {
-                    targetPlayer.eliminated = true;
-                    addLog(game, `${targetPlayer.name} had the lower card and is ELIMINATED!`);
-                } else {
-                    addLog(game, `Tie! Nothing happens.`);
-                }
-            }
-        } else {
-            addLog(game, `${targetPlayer.name} declined - protection holds!`);
-        }
-
-        game.pendingAction = null;
-
-        if (checkRoundEnd(game)) {
-            endRound(game);
-        } else {
-            nextTurn(game);
-        }
-
-        broadcastGameState(game);
+function recordConsent(game, player, accepted) {
+    const pending = game.pendingAction;
+    pending.waitingOn = pending.waitingOn.filter(id => id !== player.id);
+    if (accepted) {
+        pending.accepted.push(player.id);
+    } else {
+        game.knowledge.refuse(game.players.indexOf(player));
     }
+    addLog(game, `${player.name} ${accepted ? 'accepted' : 'declined - protection holds!'}`, accepted ? undefined : { type: 'refuse', by: player.id });
+
+    if (pending.waitingOn.length > 0) return;
+
+    if (pending.action === 'reshuffle-all') {
+        reshuffleHands(game, pending.accepted);
+    } else if (accepted) {
+        const fromPlayer = game.players.find(p => p.id === pending.playerId);
+        swapHands(game, fromPlayer, player);
+        game.knowledge.note({ worked: true });
+        addLog(game, `${fromPlayer.name} traded hands with ${player.name}`, { type: 'trade', by: fromPlayer.id, target: player.id });
+    }
+    finishTurn(game);
 }
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-});
+if (require.main === module) {
+    server.listen(PORT, () => {
+        console.log(`Server running on port ${PORT}`);
+    });
+}
+
+module.exports = { handleMessage, handleClose, games, clients, CARDS };

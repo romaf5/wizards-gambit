@@ -1,743 +1,828 @@
-// WebSocket connection
+// ---------- Session and connection ----------
 let ws = null;
-let gameState = null;
-let myPlayerId = null;
-let myPlayerName = null;
-let roomId = null;
-let isHost = false;
+let state = null;
+let queue = []; // states waiting for the animations of earlier ones
+let busy = false;
+let waitingPrompt = null; // a question that belongs to a state still in the queue
+let clickedCard = null; // where our own played card flies off from
+let me = null; // { playerId, token, roomId }
+let playPending = false; // a play was sent, waiting for the new state
+let prompt = null; // question the server asked us
+let guessTarget = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
-// Initialize
-function init() {
-    document.getElementById('create-room-btn').addEventListener('click', createRoom);
-    document.getElementById('join-room-btn').addEventListener('click', joinRoom);
-    document.getElementById('leave-room-btn').addEventListener('click', leaveRoom);
-    document.getElementById('start-game-btn').addEventListener('click', startGame);
-    document.getElementById('next-round-btn').addEventListener('click', nextRound);
-    document.getElementById('play-again-btn').addEventListener('click', playAgain);
-    document.getElementById('leave-game-btn').addEventListener('click', leaveGame);
-    document.getElementById('quit-game-btn').addEventListener('click', quitGame);
+const $ = id => document.getElementById(id);
+const nameOf = id => state.players.find(p => p.id === id)?.name ?? '';
+const isHost = () => state?.hostId === me?.playerId;
+const send = message => ws.send(JSON.stringify(message));
 
-    // Try to restore session
-    restoreSession();
+// Player names come from other people, so never put them in innerHTML unescaped
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
 }
 
 function saveSession() {
-    if (myPlayerId && roomId) {
-        sessionStorage.setItem('gameSession', JSON.stringify({
-            playerId: myPlayerId,
-            playerName: myPlayerName,
-            roomId: roomId,
-            isHost: isHost
-        }));
-    }
-}
-
-function restoreSession() {
-    const saved = sessionStorage.getItem('gameSession');
-    if (saved) {
-        try {
-            const session = JSON.parse(saved);
-            myPlayerId = session.playerId;
-            myPlayerName = session.playerName;
-            roomId = session.roomId;
-            isHost = session.isHost;
-
-            console.log('Restoring session for', myPlayerName, 'in room', roomId);
-            connectWebSocket(true); // Reconnect mode
-        } catch (e) {
-            console.error('Failed to restore session:', e);
-            sessionStorage.removeItem('gameSession');
-        }
-    }
+    sessionStorage.setItem('gameSession', JSON.stringify(me));
 }
 
 function clearSession() {
     sessionStorage.removeItem('gameSession');
-    myPlayerId = null;
-    myPlayerName = null;
-    roomId = null;
-    isHost = false;
+    me = state = prompt = waitingPrompt = guessTarget = null;
+    queue = [];
+    playPending = false;
 }
 
-function connectWebSocket(isReconnect = false) {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}`;
-
-    ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-        console.log('Connected to server');
+function connect(onOpen) {
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(`${protocol}//${location.host}`);
+    ws = socket;
+    socket.onopen = () => {
         reconnectAttempts = 0;
-
-        // If reconnecting, rejoin the game
-        if (isReconnect && myPlayerId && roomId) {
-            console.log('Rejoining game...');
-            ws.send(JSON.stringify({
-                type: 'rejoin-room',
-                roomId: roomId,
-                playerId: myPlayerId,
-                playerName: myPlayerName
-            }));
-        }
+        onOpen();
     };
-
-    ws.onmessage = (event) => {
-        const message = JSON.parse(event.data);
-        handleServerMessage(message);
+    socket.onmessage = event => {
+        if (socket === ws) handleServerMessage(JSON.parse(event.data));
     };
-
-    ws.onclose = () => {
-        console.log('Disconnected from server');
-
-        // Try to reconnect if we have a session
-        if (myPlayerId && roomId && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+    socket.onclose = () => {
+        if (socket !== ws) return;
+        if (!me) {
+            if (!state) showScreen('lobby-screen');
+        } else if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
             reconnectAttempts++;
-            console.log(`Reconnecting... attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
-            setTimeout(() => connectWebSocket(true), 2000 * reconnectAttempts);
+            toast('Connection lost. Reconnecting\u2026');
+            setTimeout(rejoin, 1500 * reconnectAttempts);
         } else {
+            clearSession();
             showScreen('lobby-screen');
-            if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-                alert('Failed to reconnect. Please rejoin the game.');
-                clearSession();
-            }
+            toast('Could not reconnect. Join again with the table code.');
         }
     };
+}
 
-    ws.onerror = (error) => {
-        console.error('WebSocket error:', error);
-    };
+function rejoin() {
+    if (me) connect(() => send({ type: 'rejoin-room', ...me }));
 }
 
 function handleServerMessage(message) {
-    console.log('Received:', message);
-
     switch (message.type) {
         case 'room-created':
-            myPlayerId = message.playerId;
-            roomId = message.roomId;
-            isHost = message.isHost;
-            saveSession();
-            showWaitingRoom();
-            break;
-
         case 'room-joined':
         case 'room-rejoined':
-            myPlayerId = message.playerId;
-            roomId = message.roomId;
-            isHost = message.isHost;
+            me = { playerId: message.playerId, token: message.token, roomId: message.roomId };
             saveSession();
-            showWaitingRoom();
             break;
-
         case 'game-state':
-            gameState = message.state;
-            updateGameUI();
+            queue.push(message.state);
+            work();
             break;
-
         case 'card-action-required':
-            showCardActionModal(message.action, message.card, message.topCard, message.eliminatedCard);
-            break;
-
         case 'protection-choice':
-            showProtectionChoiceModal(message.action, message.fromPlayer);
+            // The matching state usually follows; after a rejected choice or a reconnect it came before
+            waitingPrompt = message;
+            if (!busy) askWaitingPrompt();
             break;
-
-        case 'error':
-            alert(message.message);
-            break;
-    }
-}
-
-function createRoom() {
-    const playerName = document.getElementById('create-name').value.trim() || 'Player';
-    myPlayerName = playerName;
-
-    connectWebSocket();
-
-    ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({
-            type: 'create-room',
-            playerName
-        }));
-    });
-}
-
-function joinRoom() {
-    const playerName = document.getElementById('join-name').value.trim() || 'Player';
-    const roomCode = document.getElementById('room-code').value.trim().toUpperCase();
-
-    if (!roomCode) {
-        alert('Please enter a room code');
-        return;
-    }
-
-    myPlayerName = playerName;
-    connectWebSocket();
-
-    ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({
-            type: 'join-room',
-            roomId: roomCode,
-            playerName
-        }));
-    });
-}
-
-function leaveRoom() {
-    clearSession();
-    if (ws) {
-        ws.close();
-    }
-    showScreen('lobby-screen');
-}
-
-function startGame() {
-    ws.send(JSON.stringify({ type: 'start-game' }));
-}
-
-function playCard(cardValue) {
-    ws.send(JSON.stringify({
-        type: 'play-card',
-        cardValue
-    }));
-}
-
-function nextRound() {
-    ws.send(JSON.stringify({ type: 'next-round' }));
-    document.getElementById('round-end-modal').style.display = 'none';
-}
-
-function playAgain() {
-    ws.send(JSON.stringify({ type: 'next-round' }));
-    document.getElementById('game-over-modal').style.display = 'none';
-}
-
-function leaveGame() {
-    clearSession();
-    if (ws) {
-        ws.close();
-    }
-    showScreen('lobby-screen');
-}
-
-function quitGame() {
-    if (confirm('Are you sure you want to quit the game? You will lose your current progress.')) {
-        clearSession();
-        if (ws) {
+        case 'rejoin-failed':
+            clearSession();
             ws.close();
+            showScreen('lobby-screen');
+            toast(message.message);
+            break;
+        case 'error':
+            playPending = false;
+            toast(message.message);
+            if (state) render();
+            break;
+    }
+}
+
+function leave() {
+    if (ws) {
+        if (ws.readyState === WebSocket.OPEN) send({ type: 'leave-room' });
+        ws.close();
+    }
+    clearSession();
+    showScreen('lobby-screen');
+}
+
+// ---------- Playing back what happened ----------
+async function work() {
+    if (busy) return;
+    busy = true;
+    while (queue.length) {
+        const next = queue.shift();
+        const before = state;
+        const sameTable = before && before.roomId === next.roomId;
+        const events = sameTable ? newEvents(before, next) : [];
+        // Skip the show when nobody is looking or we have fallen behind
+        const show = sameTable && !document.hidden && !calm.matches && queue.length < 3;
+        if (show) for (const e of events) await perform(() => animateBefore(e));
+        if (!me) break; // left the table meanwhile
+
+        state = next;
+        playPending = false;
+        clickedCard = null;
+        if (!state.awaitingMe) prompt = guessTarget = null;
+        askWaitingPrompt(false);
+        render();
+        if (show) await perform(() => animateAfter(before, events));
+        if (me && state.phase !== 'lobby') renderResult();
+    }
+    busy = false;
+    if (me) askWaitingPrompt();
+}
+
+// The show must never hold up the game
+async function perform(animation) {
+    try {
+        await animation();
+    } catch (error) {
+        console.error(error);
+        $('flights').replaceChildren();
+        document.body.classList.remove('casting', 'shake');
+    }
+}
+
+function askWaitingPrompt(draw = true) {
+    if (!waitingPrompt || !state?.awaitingMe) return;
+    prompt = waitingPrompt;
+    waitingPrompt = guessTarget = null;
+
+    // Only one wizard to choose: don't ask. Once per state, so a refused answer shows the question.
+    const targets = legalTargets();
+    if (targets.length === 1 && prompt.action === 'guess') {
+        guessTarget = targets[0].id;
+    } else if (targets.length === 1 && !state.autoAnswered) {
+        state.autoAnswered = true;
+        answer({ type: 'card-action', action: prompt.action, targetPlayerId: targets[0].id });
+        return;
+    }
+    if (draw) render();
+}
+
+function newEvents(before, next) {
+    const seen = before.logs.at(-1);
+    const from = seen ? next.logs.findLastIndex(l => l.time === seen.time && l.message === seen.message) + 1 : 0;
+    return next.logs.slice(from).map(l => l.event).filter(Boolean);
+}
+
+const centreOf = el => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+};
+const seatEl = id => document.querySelector(`[data-seat="${id}"]`);
+const faceOf = id => centreOf(seatEl(id).querySelector('.who'));
+const cardEl = id => (id === me.playerId ? document.querySelector('#my-hand .card') : seatEl(id)?.querySelector('.seat-card .card')) || seatEl(id);
+const kindOf = id => castFor(state.players).get(id);
+
+function flying(html, rect) {
+    const el = document.createElement('div');
+    el.className = 'flying';
+    el.innerHTML = html;
+    Object.assign(el.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+    $('flights').append(el);
+    return el;
+}
+const moveTo = (from, to) => `translate(${to.left + to.width / 2 - from.left - from.width / 2}px, ${to.top + to.height / 2 - from.top - from.height / 2}px) scale(${to.width / from.width})`;
+
+// A face-down card travelling between two places on the table
+async function flyBack(from, to, { delay = 0, duration = 460, lift = 90 } = {}) {
+    const a = from.getBoundingClientRect(), b = to.getBoundingClientRect();
+    if (!a.width || !b.width) return;
+    const el = flying(cardBack('fill'), a);
+    el.animate([
+        { transform: 'none', opacity: delay ? 0 : 1 },
+        { transform: `translate(${(b.left + b.width / 2 - a.left - a.width / 2) / 2}px, ${(b.top + b.height / 2 - a.top - a.height / 2) / 2 - lift}px) rotate(160deg) scale(${(1 + b.width / a.width) / 2 * 1.2})`, opacity: 1 },
+        { transform: `${moveTo(a, b)} rotate(360deg)`, opacity: 1 }
+    ], { duration, delay, easing: 'cubic-bezier(.4,0,.3,1)', fill: 'both' });
+    await wait(delay + duration);
+    el.remove();
+}
+
+// The big moment: the card turns over in mid-air, fills the stage, then drops on the pile
+async function castCard(value, rect, hidden) {
+    const { glow: color } = CARD_INFO[value];
+    const h = Math.min(innerHeight * 0.66, innerWidth * 1.05, 600), w = h * 0.7;
+    const stage = document.querySelector('#game-screen .stage').getBoundingClientRect();
+    const box = { left: stage.left + stage.width / 2 - w / 2, top: innerHeight * 0.46 - h / 2, width: w, height: h };
+    const from = moveTo(box, rect);
+    document.body.classList.add('casting');
+    document.body.style.setProperty('--cast', color);
+    sound.play('card');
+    const el = flying(`<span class="flipper">${cardFace(value, 'full')}${cardBack('fill')}</span>`, box);
+    el.classList.add('spotlight');
+    el.style.setProperty('--full', `${w}px`);
+    el.animate([{ transform: from }, { transform: 'none' }], { duration: 430, easing: 'cubic-bezier(.2,.9,.25,1.12)', fill: 'both' });
+    el.firstChild.animate([{ transform: `rotateY(${hidden ? 180 : 0}deg)` }, { transform: `rotateY(${hidden ? 360 : 360}deg)` }], { duration: 520, easing: 'ease-out', fill: 'both' });
+    await wait(400);
+    const at = { x: box.left + w / 2, y: box.top + h / 2 };
+    sound.play('cast', value);
+    fx.burst(at, color, 110, 760);
+    fx.rise(box, color, 50);
+    document.body.classList.add('shake');
+    await wait(780);
+    document.body.classList.remove('casting', 'shake');
+    const pile = $('discard').getBoundingClientRect();
+    const slot = { left: pile.left, top: pile.top, width: pile.width, height: pile.height };
+    el.animate([{ transform: 'none' }, { transform: `${moveTo(box, slot)} rotate(${tilt($('discard').childElementCount)}deg)` }], { duration: 300, easing: 'cubic-bezier(.5,0,.8,.6)', fill: 'both' });
+    await wait(290);
+    sound.play('card');
+    setTimeout(() => el.remove(), 60);
+}
+
+const big = (value, side) => `<div class="duellist ${side}">${value === null ? cardBack('full') : cardFace(value, 'full')}</div>`; // null: not ours to see
+
+async function animateBefore(e) {
+    if (e.by && !seatEl(e.by)) return;
+    if (window.stage3d) return stage3d.before(e);
+    switch (e.type) {
+        case 'play': {
+            const mine = e.by === me.playerId;
+            await castCard(e.value, mine && clickedCard ? clickedCard : cardEl(e.by).getBoundingClientRect(), !mine);
+            break;
         }
-        showScreen('lobby-screen');
+        case 'guess': {
+            const from = faceOf(e.by), to = faceOf(e.target), target = seatEl(e.target);
+            sound.play('guess');
+            fx.beam(from, to, '#c79bff', 130);
+            const r = target.querySelector('.who').getBoundingClientRect();
+            const w = Math.max(78, r.width * 0.5);
+            const el = flying(cardFace(e.value, 'fill'), { left: to.x - w / 2, top: to.y - w * 0.8, width: w, height: w * 1.4 });
+            el.classList.add('thought');
+            await wait(850);
+            if (e.hit) {
+                el.classList.add('hit');
+                sound.play('bolt');
+                fx.burst(to, '#ff6a4d', 120, 620);
+                document.body.classList.add('shake');
+                say(e.by, 'right', 0.8);
+                await wait(520);
+                document.body.classList.remove('shake');
+            } else {
+                el.classList.add('miss');
+                sound.play('wrong');
+                say(e.by, 'wrong', 0.5);
+                await wait(480);
+            }
+            el.remove();
+            break;
+        }
+        case 'duel': {
+            document.body.classList.add('casting');
+            document.body.style.setProperty('--cast', '#7cc4ff');
+            say(e.by, 'duel', 0.6);
+            const el = document.createElement('div');
+            el.className = 'duel';
+            el.innerHTML = big(e.values[0], 'left') + `<p><b>${escapeHtml(nameOf(e.by))}</b><i>against</i><b>${escapeHtml(nameOf(e.target))}</b></p>` + big(e.values[1], 'right');
+            $('flights').append(el);
+            sound.play('swap');
+            await wait(620);
+            const [a, b] = [...el.querySelectorAll('.card')].map(centreOf);
+            sound.play('bolt');
+            for (let i = 0; i < 4; i++) fx.bolt(a, b, i % 2 ? '#ff8a6a' : '#7cc4ff', 70);
+            document.body.classList.add('shake');
+            const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+            fx.burst(mid, '#fff6e0', 90, 620);
+            await wait(420);
+            if (e.loser) {
+                const loser = el.querySelector(e.loser === e.by ? '.left' : '.right');
+                loser.classList.add('lost');
+                fx.burst(centreOf(loser), '#ff6a4d', 110, 560);
+            }
+            await wait(720);
+            document.body.classList.remove('casting', 'shake');
+            el.remove();
+            break;
+        }
+        case 'trade':
+        case 'steal': {
+            sound.play('swap');
+            const a = cardEl(e.by), b = cardEl(e.target);
+            fx.beam(faceOf(e.by), faceOf(e.target), e.type === 'steal' ? '#c79bff' : '#79f0e0', 90, -160);
+            say(e.target, 'hit', 0.7);
+            await Promise.all([flyBack(a, b, { duration: 720, lift: 130 }), flyBack(b, a, { duration: 720, lift: -40 })]);
+            break;
+        }
+        case 'forced': {
+            fx.beam(faceOf(e.by), faceOf(e.target), '#ff8fc7', 110);
+            say(e.target, 'hit', 0.8);
+            await wait(420);
+            await castCard(e.value, cardEl(e.target).getBoundingClientRect(), e.target !== me.playerId);
+            break;
+        }
+        case 'shuffle': {
+            sound.play('swirl');
+            const deck = $('deck-pile');
+            fx.swirl(centreOf(deck), ['#ff9d4a', '#ff6a4d', '#ffd27a', '#c79bff'], 320, 90);
+            document.body.classList.add('shake');
+            await Promise.all(e.seats.filter(seatEl).map((id, i) => flyBack(cardEl(id), deck, { delay: i * 60, duration: 560 })));
+            deck.classList.add('spin');
+            await wait(420);
+            await Promise.all(e.seats.filter(seatEl).map((id, i) => flyBack(deck, cardEl(id), { delay: i * 60, duration: 460 })));
+            deck.classList.remove('spin');
+            document.body.classList.remove('shake');
+            break;
+        }
+        case 'reversal':
+            fx.swirl(centreOf($('aside')), ['#ffd27a', '#fff6e0'], 90, 24);
+            await Promise.all([flyBack(cardEl(e.by), $('aside').firstElementChild), flyBack($('aside').firstElementChild, cardEl(e.by))]);
+            break;
+        case 'peek':
+            if (e.moved) {
+                $('deck-pile').classList.add('dip');
+                sound.play('card');
+                await wait(480);
+                $('deck-pile').classList.remove('dip');
+            }
+            break;
     }
 }
 
-function showScreen(screenId) {
-    document.querySelectorAll('.screen').forEach(screen => {
-        screen.classList.remove('active');
+async function animateAfter(before, events) {
+    if (state.phase === 'lobby') return;
+    if (!window.stage3d) for (const e of events) {
+        if (e.type === 'start') {
+            const seats = document.querySelectorAll('.seat .seat-card');
+            seats.forEach((s, i) => { flyBack($('deck-pile'), s, { delay: i * 110, duration: 480 }); setTimeout(() => sound.play('card'), i * 110); });
+        } else if (e.type === 'draw' && e.by !== me.playerId && seatEl(e.by)) {
+            flyBack($('deck-pile'), seatEl(e.by).querySelector('.seat-card'), { duration: 420, lift: 40 });
+            sound.play('card');
+        } else if (e.type === 'ward' && seatEl(e.by)) {
+            sound.play('ward');
+            fx.burst(faceOf(e.by), '#8dffb0', 80, 380);
+            say(e.by, 'ward', 0.6);
+        }
+    }
+    const fallen = state.players.filter(p => p.eliminated && before.players.find(q => q.id === p.id && !q.eliminated));
+    for (const p of fallen) {
+        sound.play('out');
+        if (!window.stage3d) fx.smoke(faceOf(p.id));
+        say(p.id, 'out', 1);
+    }
+    window.stage3d?.after(events, state, fallen.map(p => p.id));
+    const drawn = document.querySelector('#my-hand .drawn');
+    if (drawn && !before.drawnCard && window.stage3d) sound.play('turn');
+    else if (drawn && !before.drawnCard) {
+        const a = $('deck-pile').getBoundingClientRect(), b = drawn.getBoundingClientRect();
+        drawn.animate([{ transform: `translate(${a.left - b.left}px, ${a.top - b.top}px) rotateY(180deg) scale(.45)`, opacity: 0.3 }, { transform: 'none', opacity: 1 }],
+            { duration: 560, easing: 'cubic-bezier(.2,.8,.3,1)' });
+        sound.play('turn');
+    }
+    if (state.phase !== 'playing' && before.phase === 'playing') {
+        await wait(window.stage3d ? (fallen.length ? 2300 : 1800) : fallen.length ? 1300 : 800);
+        if (!me) return;
+        const winner = state.roundWinnerId;
+        if (winner) say(winner, 'win', 1);
+        sound.play(winner === me.playerId ? 'win' : 'lose');
+        if (window.stage3d) {
+            stage3d.celebrate(winner);
+            await wait(1300);
+        } else if (winner === me.playerId || state.phase === 'game-over') fx.fireworks();
+    }
+}
+
+// Only bots chat, and not every time
+function say(id, mood, chance = 1) {
+    const player = state.players.find(p => p.id === id);
+    if (!player?.isBot || Math.random() > chance) return;
+    const text = line(kindOf(id), mood);
+    const who = seatEl(id)?.querySelector('.who');
+    if (!text || !who) return;
+    who.querySelector('.bubble')?.remove();
+    const el = document.createElement('span');
+    el.className = 'bubble';
+    el.textContent = text;
+    who.append(el);
+    window.stage3d?.talk(id);
+    setTimeout(() => el.remove(), 2900);
+}
+
+let boredTimer;
+function watchForBoredom(myTurn) {
+    clearTimeout(boredTimer);
+    if (!myTurn) return;
+    boredTimer = setTimeout(() => {
+        const bots = state?.players.filter(p => p.isBot && !p.eliminated) ?? [];
+        if (bots.length) say(bots[Math.floor(Math.random() * bots.length)].id, 'bored');
+    }, 16000);
+}
+
+// Everyone at the table watches a point: whoever is on turn, or our pointer when it is us
+function lookAt(point) {
+    if (window.stage3d) return;
+    document.querySelectorAll('.stage .character').forEach(c => {
+        const r = c.getBoundingClientRect();
+        if (!r.width) return;
+        const dx = point.x - r.left - r.width / 2, dy = point.y - r.top - r.height / 2, d = Math.hypot(dx, dy) || 1;
+        const reach = Math.min(1, d / 120) * 4.5;
+        c.style.setProperty('--look', `${(dx / d * reach).toFixed(1)}px, ${(dy / d * reach).toFixed(1)}px`);
     });
-    document.getElementById(screenId).classList.add('active');
 }
 
-function showWaitingRoom() {
-    showScreen('waiting-screen');
-    document.getElementById('room-code-display').textContent = roomId;
-
-    if (isHost) {
-        document.getElementById('host-controls').style.display = 'block';
-    }
+// ---------- Rendering ----------
+let toastTimer;
+function toast(text) {
+    $('toast').textContent = text;
+    $('toast').hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
 }
 
-function updateGameUI() {
-    if (!gameState) return;
+function showScreen(id) {
+    document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === id));
+    const changed = document.body.dataset.screen !== id;
+    document.body.dataset.screen = id;
+    if (changed) window.stage3d?.screen(id);
+}
 
-    if (gameState.phase === 'lobby') {
-        // Update waiting room
-        updateWaitingRoom();
-    } else if (gameState.phase === 'playing') {
-        // Hide modals when returning to playing phase
-        document.getElementById('round-end-modal').style.display = 'none';
-        document.getElementById('game-over-modal').style.display = 'none';
+function render() {
+    if (state.phase === 'lobby') {
+        showScreen('waiting-screen');
+        renderWaitingRoom();
+    } else {
         showScreen('game-screen');
-        updateGameScreen();
-    } else if (gameState.phase === 'round-end') {
-        showRoundEndModal();
-    } else if (gameState.phase === 'game-over') {
-        showGameOverModal();
+        renderTable();
     }
 }
 
-function updateWaitingRoom() {
-    const playersList = document.getElementById('players-list');
-    const playerCount = document.getElementById('player-count');
-
-    playersList.innerHTML = '';
-    gameState.players.forEach(player => {
-        const li = document.createElement('li');
-        li.textContent = player.name;
-        if (player.id === myPlayerId) {
-            li.textContent += ' (You)';
-            li.style.fontWeight = 'bold';
-        }
-        playersList.appendChild(li);
-    });
-
-    playerCount.textContent = gameState.players.length;
-}
-
-function updateGameScreen() {
-    // Update header
-    document.getElementById('room-display').textContent = roomId;
-    document.getElementById('round-display').textContent = gameState.roundNumber;
-    document.getElementById('deck-size').textContent = gameState.deckSize;
-    document.getElementById('tokens-needed').textContent = gameState.tokensNeeded;
-
-    // Update tokens
-    updateTokensDisplay();
-
-    // Update leaderboard
-    updateLeaderboard();
-
-    // Update players
-    updatePlayersDisplay();
-
-    // Update my hand
-    updateMyHand();
-}
-
-function updateTokensDisplay() {
-    const container = document.getElementById('tokens-display');
-    container.innerHTML = '';
-
-    gameState.players.forEach(player => {
-        const div = document.createElement('div');
-        div.className = 'player-tokens';
-        const tokens = '🏆'.repeat(player.tokens);
-        div.innerHTML = `<strong>${player.name}:</strong> ${tokens} (${player.tokens})`;
-        if (player.id === myPlayerId) {
-            div.style.background = '#e8f4f8';
-        }
-        container.appendChild(div);
-    });
-}
-
-function updateLeaderboard() {
-    const container = document.getElementById('leaderboard-display');
-    container.innerHTML = '';
-
-    // Sort players by totalWins (descending), then by name
-    const sortedPlayers = [...gameState.players].sort((a, b) => {
-        if (b.totalWins !== a.totalWins) {
-            return b.totalWins - a.totalWins;
-        }
-        return a.name.localeCompare(b.name);
-    });
-
-    sortedPlayers.forEach((player, index) => {
-        const div = document.createElement('div');
-        div.className = 'leaderboard-entry';
-
-        // Add medal emoji for top 3
-        let medal = '';
-        if (index === 0 && player.totalWins > 0) medal = '🥇 ';
-        else if (index === 1 && player.totalWins > 0) medal = '🥈 ';
-        else if (index === 2 && player.totalWins > 0) medal = '🥉 ';
-
-        div.innerHTML = `<span class="rank">${medal}${index + 1}.</span> <strong>${player.name}:</strong> ${player.totalWins} wins`;
-
-        if (player.id === myPlayerId) {
-            div.style.background = '#e8f4f8';
-            div.style.fontWeight = 'bold';
-        }
-
-        container.appendChild(div);
-    });
-}
-
-function updatePlayersDisplay() {
-    const container = document.getElementById('players-container');
-    container.innerHTML = '';
-
-    gameState.players.forEach((player, index) => {
-        const div = document.createElement('div');
-        div.className = 'player-box';
-
-        if (index === gameState.currentPlayerIndex) {
-            div.classList.add('active');
-        }
-        if (player.eliminated) {
-            div.classList.add('eliminated');
-        }
-        if (player.protected) {
-            div.classList.add('protected');
-        }
-        if (player.id === myPlayerId) {
-            div.classList.add('me');
-        }
-
-        const playedCards = player.playedCards
-            .map(c => `<span class="mini-card">${c.emoji} ${c.value}</span>`)
-            .join(' ');
-
-        div.innerHTML = `
-            <div class="player-name">
-                ${player.name}
-                ${player.id === myPlayerId ? ' (You)' : ''}
-                ${player.protected ? ' 🛡️' : ''}
-                ${player.eliminated ? ' ☠️' : ''}
-            </div>
-            <div class="player-status">
-                ${player.eliminated ? 'ELIMINATED' : (player.hasCard ? 'Has card' : 'No card')}
-            </div>
-            <div class="played-cards">
-                <strong>Played:</strong> ${playedCards || '<em>None</em>'}
-            </div>
-        `;
-
-        container.appendChild(div);
-    });
-}
-
-function updateMyHand() {
-    const container = document.getElementById('my-hand');
-    container.innerHTML = '';
-
-    // Check if it's my turn and if I've drawn a card
-    const isMyTurn = gameState.currentPlayerIndex === gameState.myIndex;
-    const hasDrawnCard = gameState.drawnCard !== null;
-
-    // Collect all cards in hand
-    const cards = [gameState.myHand, gameState.drawnCard].filter(c => c);
-
-    if (cards.length === 0) {
-        container.innerHTML = '<p>No card</p>';
-        return;
+function renderWaitingRoom() {
+    $('room-code-display').textContent = state.roomId;
+    const cast = castFor(state.players);
+    const seats = state.players.map(p => `<li class="guest"><span class="who">${character(cast.get(p.id))}</span>
+        <span class="plate"><b>${escapeHtml(p.name)}</b>${p.isBot && isHost() ? `<button class="seat-remove" data-remove-bot="${p.id}" aria-label="Remove ${escapeHtml(p.name)}">&times;</button>` : ''}</span>
+        <small>${[p.id === me.playerId && 'you', p.id === state.hostId && 'host', p.isBot && 'bot'].filter(Boolean).join(', ')}</small></li>`);
+    while (seats.length < 6) seats.push(`<li class="guest free">${isHost() ? '<button data-add-bot><span>+</span>Add a bot</button>' : '<span class="stool">Empty seat</span>'}</li>`);
+    const list = $('players-list');
+    // Keep faces that are already there, so nobody pops back in
+    const key = JSON.stringify([state.players.map(p => p.id), isHost()]);
+    if (list.dataset.key !== key) {
+        list.dataset.key = key;
+        list.innerHTML = seats.join('');
     }
 
-    // Show all cards in hand, make them clickable if it's my turn and I've drawn
-    cards.forEach(card => {
-        const clickable = isMyTurn && hasDrawnCard;
-        const cardEl = createCardElement(card, clickable);
-        if (clickable) {
-            cardEl.addEventListener('click', () => playCard(card.value));
-        }
-        container.appendChild(cardEl);
+    window.stage3d?.waiting(state, cast);
+    const enough = state.players.length >= 2;
+    $('host-controls').hidden = !isHost();
+    $('start-game-btn').disabled = !enough;
+    $('waiting-hint').textContent = !isHost() ? `Waiting for ${nameOf(state.hostId)} to deal.`
+        : enough ? '' : 'Add a bot, or wait for someone to join.';
+}
+
+const seals = p => `<span class="seals" role="img" aria-label="${p.tokens} of ${state.tokensNeeded} seals">${
+    Array.from({ length: state.tokensNeeded }, (_, i) => `<i class="${i < p.tokens ? 'won' : ''}"></i>`).join('')}</span>`;
+const playedRow = p => p.playedCards.map(c => cardFace(c.value, 'mini')).join('');
+
+function seatStatus(player) {
+    if (player.left) return 'Left the table';
+    if (player.eliminated) return 'Out this round';
+    if (state.phase !== 'playing') return '';
+    if (state.waitingFor?.playerIds.includes(player.id)) return 'Deciding\u2026';
+    if (state.players[state.currentPlayerIndex].id === player.id) return state.waitingFor ? 'Waiting for an answer' : 'Choosing a card';
+    if (player.protected) return 'Warded';
+    return '';
+}
+
+// Opponents we may pick for the card we just played
+function legalTargets() {
+    const targeted = ['guess', 'compare', 'trade-hands', 'force-play'];
+    if (prompt?.type !== 'card-action-required' || !targeted.includes(prompt.action)) return [];
+    return state.players.filter(p => p.id !== me.playerId && !p.eliminated &&
+        (prompt.action === 'trade-hands' || !p.protected));
+}
+
+// Only touch what changed: replacing a character would restart its breathing and blinking
+function put(el, html) {
+    if (el.dataset.html !== html) {
+        el.dataset.html = html;
+        el.innerHTML = html;
+    }
+}
+
+function seatShell(p, kind) {
+    return `<div class="seat" data-seat="${p.id}" data-kind="${kind}"><span class="who">${character(kind)}${leftHat(kind)}<span class="ward"></span></span>
+        <span class="plate"></span><small class="status"></small><span class="tray"><span class="seat-card"></span><span class="played"></span></span></div>`;
+}
+
+function updateSeat(p, targets) {
+    const el = seatEl(p.id);
+    const playing = state.phase === 'playing';
+    const canTarget = targets.includes(p);
+    const set = (name, on) => el.classList.toggle(name, Boolean(on));
+    set('active', playing && p === state.players[state.currentPlayerIndex]);
+    set('out', p.eliminated);
+    set('warded', p.protected && !p.eliminated);
+    set('target', canTarget);
+    set('chosen', guessTarget === p.id);
+    set('happy', !playing && p.id === state.roundWinnerId);
+    if (canTarget) {
+        el.dataset.target = p.id;
+        el.tabIndex = 0;
+        el.setAttribute('role', 'button');
+        el.setAttribute('aria-label', `Choose ${p.name}`);
+    } else {
+        ['data-target', 'tabindex', 'role', 'aria-label'].forEach(a => el.removeAttribute(a));
+    }
+    put(el.querySelector('.plate'), `<b>${escapeHtml(p.name)}</b>${seals(p)}`);
+    put(el.querySelector('.status'), seatStatus(p));
+    put(el.querySelector('.played'), playedRow(p));
+    const card = el.querySelector('.seat-card');
+    if (card) put(card, p.hand ? cardFace(p.hand.value, 'mid') : p.hasCard ? cardBack('mid') : '');
+}
+
+function renderTable() {
+    const mine = state.players[state.myIndex];
+    const playing = state.phase === 'playing';
+    const current = state.players[state.currentPlayerIndex];
+    const myTurn = playing && (state.awaitingMe || (current.id === me.playerId && !state.waitingFor));
+
+    // The server already counts the coming round once one has ended
+    $('round-display').textContent = state.roundNumber - (state.phase === 'round-end' ? 1 : 0);
+    $('tokens-needed').textContent = state.tokensNeeded;
+    $('room-display').textContent = state.roomId;
+    document.body.classList.toggle('my-turn', myTurn);
+
+    // Opponents in turn order, starting with whoever plays after us
+    const n = state.players.length;
+    const others = Array.from({ length: n - 1 }, (_, i) => state.players[(state.myIndex + 1 + i) % n]);
+    const cast = castFor(state.players);
+    const row = $('opponents');
+    const key = others.map(p => p.id + cast.get(p.id)).join();
+    if (row.dataset.key !== key) {
+        row.dataset.key = key;
+        row.dataset.count = document.body.dataset.count = others.length;
+        row.innerHTML = others.map(p => seatShell(p, cast.get(p.id))).join('');
+        $('my-seat').innerHTML = seatShell(mine, cast.get(mine.id));
+        $('my-seat').querySelector('.seat-card').remove();
+    }
+    const targets = legalTargets();
+    others.forEach(p => updateSeat(p, targets));
+    updateSeat(mine, []);
+
+    renderCentre();
+    renderHand(mine, playing && current.id === me.playerId);
+    renderPrompt();
+    renderNotes();
+    if (playing) $('result').hidden = true;
+    window.stage3d?.sync(state, cast, me.playerId, { targets, canPlay: $('my-hand').classList.contains('playable') });
+    watchForBoredom(myTurn);
+    requestAnimationFrame(() => { if (state && seatEl(current.id)) lookAt(faceOf(current.id)); });
+}
+
+const tilt = i => [-7, 5, -2, 11, -12, 3, 8, -5][i % 8];
+// Log lines carry emoji for plain-text readers; the table has its own artwork
+const plain = text => text.replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, '').replace(/\s+(?=[!)]|$)/g, '').replace(/\s{2,}/g, ' ').trim();
+
+
+function renderCentre() {
+    $('deck-size').textContent = state.deckSize;
+    put($('deck-pile'), state.deckSize ? Array.from({ length: Math.min(8, Math.ceil(state.deckSize / 2)) }, () => cardBack('mid')).join('') : '<span class="card mid empty"></span>');
+
+    // Everything cast this round, thrown on one untidy pile
+    const events = state.logs.map(l => l.event);
+    const cast = events.slice(events.findLastIndex(e => e?.type === 'start') + 1).filter(e => e?.type === 'play' || e?.type === 'forced');
+    put($('discard'), cast.map((e, i) => `<span style="rotate:${tilt(i)}deg;translate:${tilt(i + 3) * 0.7}px ${tilt(i + 5) * 0.5}px">${cardFace(e.value, 'mid')}</span>`).slice(-9).join('') || '<span class="card mid empty"></span>');
+    const last = cast.at(-1);
+    $('discard-label').textContent = last ? CARD_INFO[last.value].name : 'No spells cast';
+
+    put($('aside'), cardBack('mid') + state.removedFaceUp.map(c => cardFace(c.value, 'mid')).join(''));
+    $('aside-label').textContent = state.removedFaceUp.length ? 'Out of this round' : 'Face-down card';
+
+    const news = state.logs.map(l => l.message).filter(m => !m.endsWith(' drew a card') && !m.startsWith('==='));
+    $('herald').textContent = plain(news.at(-1) ?? '');
+}
+
+function renderHand(mine, myTurn) {
+    const cards = mine.eliminated ? [] : [state.myHand, state.drawnCard].filter(Boolean);
+    const canPlay = myTurn && state.drawnCard && !playPending && !state.waitingFor;
+    $('my-hand').classList.toggle('playable', Boolean(canPlay));
+    put($('my-hand'), cards.map((c, i) => canPlay
+        ? `<button class="hand-card ${i ? 'drawn' : ''}" data-play="${c.value}" style="--glow:${CARD_INFO[c.value].glow}" aria-label="Play ${c.value}, ${CARD_INFO[c.value].name}: ${CARD_INFO[c.value].rule}">${cardFace(c.value)}</button>`
+        : `<span class="hand-card ${i ? 'drawn' : ''}">${cardFace(c.value)}</span>`).join(''));
+    $('hand-hint').textContent = canPlay ? 'Cast one, keep the other' : mine.eliminated && state.phase === 'playing' ? 'You are out. Watch how it ends.' : '';
+}
+
+const PROMPTS = {
+    'guess': 'Whose mind will you read?',
+    'compare': 'Who will you duel?',
+    'trade-hands': 'Who will you trade hands with?',
+    'force-play': 'Whose card will you force out?'
+};
+
+function renderPrompt() {
+    const box = $('prompt');
+    box.hidden = !prompt || state.phase !== 'playing';
+    if (box.hidden) return;
+
+    const button = (label, answer, kind = '') =>
+        `<button class="btn ${kind}" data-answer='${JSON.stringify(answer)}'>${label}</button>`;
+    let title, text = '', options;
+
+    if (prompt.type === 'protection-choice') {
+        const from = escapeHtml(prompt.fromPlayer);
+        const shuffle = prompt.action === 'reshuffle-all';
+        title = shuffle ? `${from} cast Chaos Shuffle` : `${from} wants to trade hands`;
+        text = 'Your ward lets you refuse.';
+        options = button(shuffle ? 'Join the shuffle' : 'Trade hands', { type: 'protection-response', accepted: true }) +
+            button('Keep my card', { type: 'protection-response', accepted: false }, 'primary');
+    } else if (prompt.action === 'look-deck') {
+        title = 'The top card of the deck';
+        options = cardFace(prompt.topCard.value, 'mid') + '<span class="stackv">' +
+            button('Leave it on top', { type: 'card-action', action: 'look-deck', placement: 'top' }, 'primary') +
+            button('Send it to the bottom', { type: 'card-action', action: 'look-deck', placement: 'bottom' }) + '</span>';
+    } else if (prompt.action === 'look-eliminated') {
+        title = 'The face-down card';
+        options = cardFace(prompt.eliminatedCard.value, 'mid') + '<span class="stackv">' +
+            button('Take it, give up mine', { type: 'card-action', action: 'look-eliminated', swap: true }) +
+            button('Keep my card', { type: 'card-action', action: 'look-eliminated', swap: false }, 'primary') + '</span>';
+    } else if (guessTarget) {
+        const unseen = unseenCounts();
+        title = `What is ${escapeHtml(nameOf(guessTarget))} holding?`;
+        text = 'Below each card: how many you have not seen yet.';
+        options = '<span class="guesses">' + [0, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(v =>
+            `<button class="guess ${unseen[v] ? '' : 'gone'}" aria-label="${v} ${CARD_INFO[v].name}, ${unseen[v]} unseen" data-answer='${JSON.stringify({ type: 'card-action', action: 'guess', targetPlayerId: guessTarget, value: v })}'>
+                ${cardFace(v, 'mid')}<small>${unseen[v]} left</small></button>`).join('') + '</span>';
+    } else {
+        title = PROMPTS[prompt.action];
+        text = 'Pick a wizard here or at the table.';
+        options = legalTargets().map(p =>
+            `<button class="btn" data-target="${p.id}">${escapeHtml(p.name)}${p.protected ? ' (warded)' : ''}</button>`).join('');
+    }
+    $('prompt-title').innerHTML = title;
+    $('prompt-text').textContent = text;
+    $('prompt-options').innerHTML = options;
+}
+
+// Copies of each card we cannot account for from where we sit
+function unseenCounts() {
+    const counts = Object.fromEntries(Object.entries(CARD_INFO).map(([v, c]) => [v, c.count]));
+    const seen = [state.myHand, state.drawnCard, prompt?.topCard, prompt?.eliminatedCard,
+        ...state.removedFaceUp, ...state.players.flatMap(p => p.playedCards),
+        ...state.players.filter(p => p.id !== me.playerId).map(p => p.hand)].filter(Boolean);
+    seen.forEach(c => { counts[c.value] = Math.max(0, counts[c.value] - 1); });
+    return counts;
+}
+
+function renderNotes() {
+    const unseen = unseenCounts();
+    $('grimoire').innerHTML = Object.keys(CARD_INFO).map(Number).sort((a, b) => b - a).map(v => {
+        const { name, count, ink, rule } = CARD_INFO[v];
+        const pips = Array.from({ length: count }, (_, i) => `<i class="${i < unseen[v] ? 'left' : ''}"></i>`).join('');
+        return `<li class="${unseen[v] ? '' : 'gone'}" style="--ink:${ink}" title="${rule}"><b>${v}</b><span>${name}</span>
+            <span class="pips" role="img" aria-label="${unseen[v]} of ${count} unseen">${pips}</span></li>`;
+    }).join('');
+
+    const list = $('chronicle');
+    list.innerHTML = state.logs.map(({ message }) => {
+        const heading = message.match(/^=== (.*) ===$/);
+        return heading ? `<li class="mark">${escapeHtml(heading[1])}</li>`
+            : `<li class="${/ELIMINATED|WINS|wins/.test(message) ? 'loud' : ''}">${escapeHtml(plain(message))}</li>`;
+    }).join('');
+    list.scrollTop = list.scrollHeight;
+}
+
+function renderResult() {
+    const over = state.phase === 'game-over';
+    const box = $('result');
+    const wasHidden = box.hidden;
+    box.hidden = state.phase === 'playing';
+    if (box.hidden) return;
+
+    const winner = state.players.find(p => p.id === state.roundWinnerId);
+    const mineWon = winner?.id === me.playerId;
+    $('result-title').textContent = !winner ? 'Nobody wins the round'
+        : over ? (mineWon ? 'You win the game' : `${winner.name} wins the game`)
+        : mineWon ? 'You win the round' : `${winner.name} wins the round`;
+
+    put($('result-face'), winner ? character(castFor(state.players).get(winner.id)) : '');
+    const shown = state.players.filter(p => p.hand);
+    const wildBeatsArchmage = winner?.hand?.value === 0;
+    $('result-text').textContent = !winner ? 'The highest cards and the cards played both tied.'
+        : wildBeatsArchmage ? 'Wild Magic beats the Archmage.'
+        : shown.length ? 'The deck ran out. Highest card wins, ties go to the higher total played.'
+        : 'Every other wizard is out.';
+    $('result-hands').innerHTML = shown.map(p => `<figure class="${p === winner ? 'winner' : ''}">
+        ${cardFace(p.hand.value, 'mid')}<figcaption>${escapeHtml(p.name)}</figcaption></figure>`).join('');
+    $('result-standings').innerHTML = state.players.filter(p => !p.left).map(p =>
+        `<li><span>${escapeHtml(p.name)}</span>${seals(p)}<small>${p.totalWins} ${p.totalWins === 1 ? 'game' : 'games'} won</small></li>`).join('');
+
+    $('next-round-btn').hidden = over || !isHost();
+    $('play-again-btn').hidden = !over;
+    $('result-hint').textContent = over || isHost() ? '' : `Waiting for ${nameOf(state.hostId)} to deal the next round.`;
+    if (wasHidden) box.querySelector('.actions button:not([hidden])')?.focus();
+}
+
+// ---------- Input ----------
+function init() {
+    if (!window.stage3d) {
+        installArt();
+        $('room').innerHTML = roomArt();
+    }
+    document.querySelectorAll('.candles').forEach(el => { el.innerHTML = candle(); });
+    $('cover-cast').innerHTML = ['toad', 'cat', 'owl', 'fox', 'bat', 'hedgehog'].map(k => `<span class="who">${character(k)}</span>`).join('');
+    if (!window.stage3d) fx.start();
+
+    // Cards lean towards the pointer, and the table watches it on our turn
+    let pointer = null;
+    addEventListener('pointermove', e => {
+        if (!pointer) requestAnimationFrame(() => {
+            const p = pointer;
+            pointer = null;
+            if (!state || document.body.classList.contains('my-turn')) lookAt({ x: p.clientX, y: p.clientY });
+            const card = p.target.closest?.('.hand-card');
+            if (!card || calm.matches) return;
+            const r = card.getBoundingClientRect();
+            const x = (p.clientX - r.left) / r.width - 0.5, y = (p.clientY - r.top) / r.height - 0.5;
+            card.style.setProperty('--rx', `${(-y * 18).toFixed(1)}deg`);
+            card.style.setProperty('--ry', `${(x * 22).toFixed(1)}deg`);
+            card.style.setProperty('--shine', `${(x * 100 + 50).toFixed(0)}%`);
+        });
+        pointer = e;
     });
-}
+    $('sound-btn').textContent = sound.muted ? 'Sound off' : 'Sound on';
+    $('sound-btn').addEventListener('click', () => { $('sound-btn').textContent = sound.toggle() ? 'Sound off' : 'Sound on'; });
+    $('game-screen').addEventListener('keydown', e => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.seat[data-target]')) {
+            e.preventDefault();
+            e.target.click();
+        }
+    });
 
-function createCardElement(card, clickable = false) {
-    const div = document.createElement('div');
-    div.className = 'game-card' + (clickable ? ' clickable' : '');
-    div.innerHTML = `
-        <div class="card-value">${card.value}</div>
-        <div class="card-emoji">${card.emoji}</div>
-        <div class="card-name">${card.name}</div>
-        <div class="card-description">${card.description || ''}</div>
-    `;
-    return div;
-}
-
-function showCardActionModal(action, card, topCard, eliminatedCard) {
-    const modal = document.getElementById('action-modal');
-    const title = document.getElementById('action-title');
-    const description = document.getElementById('action-description');
-    const options = document.getElementById('action-options');
-
-    title.textContent = `${card.name} - Choose Action`;
-    description.textContent = card.description;
-    options.innerHTML = '';
-
-    switch (action) {
-        case 'guess':
-            showGuessOptions(options);
-            break;
-        case 'look-deck':
-            showLookDeckOptions(options, topCard);
-            break;
-        case 'look-eliminated':
-            showLookEliminatedOptions(options, eliminatedCard);
-            break;
-        case 'compare':
-        case 'trade-hands':
-        case 'force-play':
-            showPlayerSelectionOptions(options, action);
-            break;
-        default:
-            // Action automatically resolves
-            modal.style.display = 'none';
+    $('create-form').addEventListener('submit', e => {
+        e.preventDefault();
+        connect(() => send({ type: 'create-room', playerName: $('create-name').value }));
+    });
+    $('join-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const roomId = $('room-code').value.trim().toUpperCase();
+        if (!roomId) {
+            toast('Enter the table code first.');
+            $('room-code').focus();
             return;
-    }
-
-    modal.style.display = 'flex';
-}
-
-function showGuessOptions(container) {
-    const players = gameState.players.filter(p =>
-        p.id !== myPlayerId && !p.eliminated && !p.protected
-    );
-
-    if (players.length === 0) {
-        container.innerHTML = '<p>No eligible players</p>';
-        return;
-    }
-
-    container.innerHTML = '<p>Select a player and guess their card:</p>';
-
-    players.forEach(player => {
-        const btn = document.createElement('button');
-        btn.className = 'btn btn-secondary';
-        btn.textContent = player.name;
-        btn.addEventListener('click', () => showGuessValues(player.id));
-        container.appendChild(btn);
+        }
+        connect(() => send({ type: 'join-room', roomId, playerName: $('join-name').value }));
     });
-}
-
-function showGuessValues(targetPlayerId) {
-    const container = document.getElementById('action-options');
-    container.innerHTML = '<p>Guess their card value (0, 2-10):</p>';
-
-    // Can guess 0 and 2-10, but NOT 1 (Crystal Bowl)
-    const guessableValues = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-
-    guessableValues.forEach(value => {
-        const btn = document.createElement('button');
-        btn.className = 'btn btn-secondary';
-        btn.textContent = value;
-        btn.addEventListener('click', () => {
-            ws.send(JSON.stringify({
-                type: 'card-action',
-                action: 'guess',
-                targetPlayerId,
-                value: value
-            }));
-            document.getElementById('action-modal').style.display = 'none';
-        });
-        container.appendChild(btn);
+    $('copy-code-btn').addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(state.roomId);
+            $('copy-hint').textContent = 'Copied';
+        } catch {
+            $('copy-hint').textContent = 'Select and copy it by hand';
+        }
+        setTimeout(() => { $('copy-hint').textContent = 'Click to copy'; }, 2000);
     });
-}
-
-function showPlayerSelectionOptions(container, action) {
-    // Protected players can still be targeted by trade-hands (swap)
-    let players;
-    if (action === 'trade-hands') {
-        players = gameState.players.filter(p =>
-            p.id !== myPlayerId && !p.eliminated
-        );
-    } else {
-        players = gameState.players.filter(p =>
-            p.id !== myPlayerId && !p.eliminated && !p.protected
-        );
-    }
-
-    if (players.length === 0) {
-        container.innerHTML = '<p>No eligible players</p>';
-        setTimeout(() => {
-            document.getElementById('action-modal').style.display = 'none';
-        }, 2000);
-        return;
-    }
-
-    container.innerHTML = '<p>Select a player:</p>';
-
-    players.forEach(player => {
-        const btn = document.createElement('button');
-        btn.className = 'btn btn-secondary';
-        btn.textContent = player.name + (player.protected ? ' 🛡️' : '');
-        btn.addEventListener('click', () => {
-            ws.send(JSON.stringify({
-                type: 'card-action',
-                action,
-                targetPlayerId: player.id
-            }));
-            document.getElementById('action-modal').style.display = 'none';
-        });
-        container.appendChild(btn);
+    $('players-list').addEventListener('click', e => {
+        const remove = e.target.closest('[data-remove-bot]');
+        if (remove) send({ type: 'remove-bot', playerId: remove.dataset.removeBot });
+        else if (e.target.closest('[data-add-bot]')) send({ type: 'add-bot' });
     });
-}
-
-function showLookDeckOptions(container, topCard) {
-    if (!topCard) {
-        container.innerHTML = '<p>The deck is empty!</p>';
-        setTimeout(() => {
-            document.getElementById('action-modal').style.display = 'none';
-        }, 2000);
-        return;
-    }
-
-    // Show the top card
-    container.innerHTML = `
-        <div style="margin-bottom: 20px;">
-            <p><strong>Top card of the deck:</strong></p>
-            <div class="game-card" style="margin: 10px auto; max-width: 200px;">
-                <div class="card-value">${topCard.value}</div>
-                <div class="card-emoji">${topCard.emoji}</div>
-                <div class="card-name">${topCard.name}</div>
-            </div>
-        </div>
-        <p>Where would you like to place this card?</p>
-    `;
-
-    // Add placement buttons
-    const topBtn = document.createElement('button');
-    topBtn.className = 'btn btn-primary';
-    topBtn.textContent = 'Leave on Top';
-    topBtn.style.margin = '5px';
-    topBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'card-action',
-            action: 'look-deck',
-            placement: 'top'
-        }));
-        document.getElementById('action-modal').style.display = 'none';
+    $('start-game-btn').addEventListener('click', () => send({ type: 'start-game' }));
+    $('next-round-btn').addEventListener('click', () => send({ type: 'next-round' }));
+    $('play-again-btn').addEventListener('click', () => send({ type: 'next-round' }));
+    $('leave-room-btn').addEventListener('click', leave);
+    $('leave-game-btn').addEventListener('click', leave);
+    $('quit-game-btn').addEventListener('click', () => {
+        if (confirm('Quit this game? You cannot come back to your seat.')) leave();
+    });
+    $('notes-btn').addEventListener('click', () => {
+        const wide = innerWidth >= 1180;
+        const open = $('notes').classList.toggle(wide ? 'closed' : 'open') !== wide;
+        $('notes-btn').setAttribute('aria-expanded', open);
+        window.stage3d?.resize();
     });
 
-    const bottomBtn = document.createElement('button');
-    bottomBtn.className = 'btn btn-secondary';
-    bottomBtn.textContent = 'Move to Bottom';
-    bottomBtn.style.margin = '5px';
-    bottomBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'card-action',
-            action: 'look-deck',
-            placement: 'bottom'
-        }));
-        document.getElementById('action-modal').style.display = 'none';
+    // The table is redrawn on every update, so listen on containers that stay
+    $('game-screen').addEventListener('click', e => {
+        const el = e.target.closest('[data-play], [data-target], [data-answer]');
+        if (!el) return;
+        if (el.dataset.play) {
+            playPending = true; // ignore a double click until the server answers
+            clickedCard = el.getBoundingClientRect();
+            send({ type: 'play-card', cardValue: Number(el.dataset.play) });
+            el.classList.add('leaving');
+            render();
+        } else if (el.dataset.target && prompt?.action === 'guess') {
+            guessTarget = el.dataset.target;
+            render();
+        } else if (el.dataset.target && prompt) {
+            answer({ type: 'card-action', action: prompt.action, targetPlayerId: el.dataset.target });
+        } else if (el.dataset.answer) {
+            answer(JSON.parse(el.dataset.answer));
+        }
     });
 
-    container.appendChild(topBtn);
-    container.appendChild(bottomBtn);
-}
-
-function showLookEliminatedOptions(container, eliminatedCard) {
-    if (!eliminatedCard) {
-        container.innerHTML = '<p>No eliminated cards to view!</p>';
-        setTimeout(() => {
-            document.getElementById('action-modal').style.display = 'none';
-        }, 2000);
-        return;
-    }
-
-    // Show the eliminated card and current card
-    container.innerHTML = `
-        <div style="margin-bottom: 20px;">
-            <p><strong>Eliminated card:</strong></p>
-            <div class="game-card" style="margin: 10px auto; max-width: 200px;">
-                <div class="card-value">${eliminatedCard.value}</div>
-                <div class="card-emoji">${eliminatedCard.emoji}</div>
-                <div class="card-name">${eliminatedCard.name}</div>
-            </div>
-        </div>
-        <p>Do you want to swap your current card with this eliminated card?</p>
-    `;
-
-    // Add swap button
-    const swapBtn = document.createElement('button');
-    swapBtn.className = 'btn btn-primary';
-    swapBtn.textContent = 'Swap Cards';
-    swapBtn.style.margin = '5px';
-    swapBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'card-action',
-            action: 'look-eliminated',
-            swap: true
-        }));
-        document.getElementById('action-modal').style.display = 'none';
-    });
-
-    // Add keep button
-    const keepBtn = document.createElement('button');
-    keepBtn.className = 'btn btn-secondary';
-    keepBtn.textContent = 'Keep My Card';
-    keepBtn.style.margin = '5px';
-    keepBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'card-action',
-            action: 'look-eliminated',
-            swap: false
-        }));
-        document.getElementById('action-modal').style.display = 'none';
-    });
-
-    container.appendChild(swapBtn);
-    container.appendChild(keepBtn);
-}
-
-function showRoundEndModal() {
-    const modal = document.getElementById('round-end-modal');
-    const result = document.getElementById('round-result');
-
-    // Find winner from logs
-    const lastLogs = gameState.logs.slice(-5);
-    const winnerLog = lastLogs.find(log => log.message.includes('wins'));
-
-    result.textContent = winnerLog ? winnerLog.message : 'Round complete!';
-    modal.style.display = 'flex';
-
-    if (!isHost) {
-        document.getElementById('next-round-btn').style.display = 'none';
-        result.textContent += '\nWaiting for host to start next round...';
-    } else {
-        document.getElementById('next-round-btn').style.display = 'block';
+    const saved = sessionStorage.getItem('gameSession');
+    if (saved) {
+        me = JSON.parse(saved);
+        rejoin();
     }
 }
 
-function showGameOverModal() {
-    const modal = document.getElementById('game-over-modal');
-    const result = document.getElementById('game-result');
-
-    const lastLogs = gameState.logs.slice(-3);
-    const winnerLog = lastLogs.find(log => log.message.includes('WINS THE GAME'));
-
-    result.textContent = winnerLog ? winnerLog.message : 'Game over!';
-    modal.style.display = 'flex';
+function answer(message) {
+    prompt = guessTarget = null;
+    send(message);
+    render();
 }
 
-function showProtectionChoiceModal(action, fromPlayer) {
-    const modal = document.getElementById('action-modal');
-    const title = document.getElementById('action-title');
-    const description = document.getElementById('action-description');
-    const options = document.getElementById('action-options');
-
-    const actionNames = {
-        'compare': 'compare cards',
-        'trade-hands': 'trade hands',
-        'reshuffle-all': 'participate in the shuffle'
-    };
-
-    title.textContent = '🛡️ Protection - Your Choice';
-    description.textContent = `${fromPlayer} wants to ${actionNames[action] || action}. You are protected. Do you want to participate?`;
-
-    options.innerHTML = '';
-
-    const acceptBtn = document.createElement('button');
-    acceptBtn.className = 'btn btn-primary';
-    acceptBtn.textContent = 'Accept';
-    acceptBtn.style.margin = '5px';
-    acceptBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'protection-response',
-            accepted: true
-        }));
-        modal.style.display = 'none';
-    });
-
-    const declineBtn = document.createElement('button');
-    declineBtn.className = 'btn btn-secondary';
-    declineBtn.textContent = 'Decline (Keep Protection)';
-    declineBtn.style.margin = '5px';
-    declineBtn.addEventListener('click', () => {
-        ws.send(JSON.stringify({
-            type: 'protection-response',
-            accepted: false
-        }));
-        modal.style.display = 'none';
-    });
-
-    options.appendChild(acceptBtn);
-    options.appendChild(declineBtn);
-
-    modal.style.display = 'flex';
-}
-
-// Initialize on load
 document.addEventListener('DOMContentLoaded', init);

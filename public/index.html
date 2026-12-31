@@ -3,126 +3,119 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Wizard's Gambit - Multiplayer Card Game</title>
+    <meta name="theme-color" content="#1c1218">
+    <title>Wizard's Gambit</title>
+    <link rel="preload" href="fonts/im-fell-english-sc.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="styles.css">
 </head>
-<body>
-    <div id="app">
-        <!-- Lobby Screen -->
-        <div id="lobby-screen" class="screen active">
-            <div class="lobby-container">
-                <h1>🧙‍♂️ Wizard's Gambit ✨</h1>
-                <p class="tagline">A Magical Strategy Card Game</p>
+<body data-screen="lobby-screen">
+    <div class="world" aria-hidden="true"><div id="room"></div></div>
+    <div class="tabletop" aria-hidden="true"></div>
 
-                <div class="lobby-options">
-                    <div class="option-card">
-                        <h2>Create New Game</h2>
-                        <input type="text" id="create-name" placeholder="Your Name" maxlength="20">
-                        <button id="create-room-btn" class="btn btn-primary">Create Room</button>
-                    </div>
-
-                    <div class="option-card">
-                        <h2>Join Existing Game</h2>
-                        <input type="text" id="join-name" placeholder="Your Name" maxlength="20">
-                        <input type="text" id="room-code" placeholder="Room Code" maxlength="10">
-                        <button id="join-room-btn" class="btn btn-primary">Join Room</button>
-                    </div>
+    <!-- Lobby -->
+    <main id="lobby-screen" class="screen active stage">
+        <div class="title"><h1>Wizard&rsquo;s Gambit</h1><p>Hold one spell. Cast the other. Trust nobody.</p></div>
+        <div id="cover-cast" class="cover-cast" aria-hidden="true"></div>
+        <div class="cover-forms">
+            <span class="candles"></span>
+            <form id="create-form" class="paper">
+                <h2>Open a table</h2>
+                <label for="create-name">Your name</label>
+                <input type="text" id="create-name" maxlength="20" autocomplete="nickname">
+                <button id="create-room-btn" class="btn primary">Open a table</button>
+            </form>
+            <form id="join-form" class="paper">
+                <h2>Join a table</h2>
+                <div class="pair">
+                    <div><label for="join-name">Your name</label><input type="text" id="join-name" maxlength="20" autocomplete="nickname"></div>
+                    <div><label for="room-code">Table code</label><input type="text" id="room-code" maxlength="10" autocomplete="off" autocapitalize="characters" spellcheck="false"></div>
                 </div>
+                <button id="join-room-btn" class="btn">Join table</button>
+            </form>
+            <span class="candles"></span>
+        </div>
+    </main>
+
+    <!-- Waiting room -->
+    <main id="waiting-screen" class="screen stage">
+        <h1 class="visually-hidden">Waiting for players</h1>
+        <ul id="players-list" class="guests"></ul>
+        <div class="waiting-table">
+            <span class="candles"></span>
+            <div class="paper waiting">
+                <p>Share this code, or fill the seats with trained bots.</p>
+                <button id="copy-code-btn" class="code" title="Copy table code"><span id="room-code-display"></span><small id="copy-hint">Click to copy</small></button>
+                <div id="host-controls" hidden><button id="start-game-btn" class="btn primary">Deal the cards</button></div>
+                <p id="waiting-hint" class="hint"></p>
+                <button id="leave-room-btn" class="btn quiet">Leave table</button>
+            </div>
+            <span class="candles"></span>
+        </div>
+    </main>
+
+    <!-- Table -->
+    <main id="game-screen" class="screen">
+        <header class="bar">
+            <p>Round <b id="round-display">1</b></p>
+            <p>First to <b id="tokens-needed">2</b> seals</p>
+            <p class="bar-code">Table <b id="room-display"></b></p>
+            <button id="sound-btn" class="btn quiet small"></button>
+            <button id="notes-btn" class="btn quiet small" aria-expanded="false" aria-controls="notes">Notes</button>
+            <button id="quit-game-btn" class="btn quiet small">Quit</button>
+        </header>
+
+        <section class="stage" aria-label="Table">
+            <div id="opponents" class="opponents"></div>
+            <div class="centre">
+                <div class="pile"><div id="deck-pile" class="stack"></div><p><b id="deck-size">0</b> left</p></div>
+                <div class="pile"><div id="discard" class="discard"></div><p id="discard-label"></p></div>
+                <div class="pile"><div id="aside" class="aside"></div><p id="aside-label"></p></div>
+            </div>
+            <p id="herald" class="herald" role="status" aria-live="polite"></p>
+            <div id="prompt" class="prompt paper" hidden>
+                <h2 id="prompt-title"></h2>
+                <p id="prompt-text"></p>
+                <div id="prompt-options"></div>
+            </div>
+            <div class="mine">
+                <div id="my-seat" class="my-seat"></div>
+                <div id="my-hand" class="hand"></div>
+                <div class="beside"><p id="hand-hint" class="hand-hint"></p><span class="candles"></span></div>
+            </div>
+        </section>
+
+        <aside id="notes" class="notes paper">
+            <section><h2>Spells still unseen</h2><ol id="grimoire" class="grimoire"></ol></section>
+            <section class="chronicle-box"><h2>Chronicle</h2><ol id="chronicle" class="chronicle"></ol></section>
+        </aside>
+
+        <div id="result" class="result" role="dialog" aria-modal="true" aria-labelledby="result-title" hidden>
+            <div class="result-sheet paper">
+                <div id="result-face" class="result-face"></div>
+                <h2 id="result-title"></h2>
+                <p id="result-text"></p>
+                <div id="result-hands" class="result-hands"></div>
+                <ul id="result-standings" class="standings"></ul>
+                <div class="actions">
+                    <button id="next-round-btn" class="btn primary">Next round</button>
+                    <button id="play-again-btn" class="btn primary">Play again</button>
+                    <button id="leave-game-btn" class="btn quiet">Leave table</button>
+                </div>
+                <p id="result-hint" class="hint"></p>
             </div>
         </div>
+    </main>
 
-        <!-- Waiting Room Screen -->
-        <div id="waiting-screen" class="screen">
-            <div class="waiting-container">
-                <h1>Waiting Room</h1>
-                <div class="room-info">
-                    <h2>Room Code: <span id="room-code-display"></span></h2>
-                    <p>Share this code with your friends!</p>
-                </div>
-
-                <div class="players-waiting">
-                    <h3>Players (<span id="player-count">0</span>/6):</h3>
-                    <ul id="players-list"></ul>
-                </div>
-
-                <div id="host-controls" style="display: none;">
-                    <button id="start-game-btn" class="btn btn-primary">Start Game</button>
-                    <p class="hint">Need 2-6 players to start</p>
-                </div>
-
-                <button id="leave-room-btn" class="btn btn-secondary">Leave Room</button>
-            </div>
-        </div>
-
-        <!-- Game Screen -->
-        <div id="game-screen" class="screen">
-            <!-- Game Header -->
-            <div class="game-header">
-                <div class="header-left">
-                    <h2>Wizard's Gambit</h2>
-                    <div class="game-info">
-                        <span>Room: <strong id="room-display"></strong></span>
-                        <span>Round: <strong id="round-display">1</strong></span>
-                        <span>Deck: <strong id="deck-size">0</strong></span>
-                    </div>
-                </div>
-                <button id="quit-game-btn" class="btn btn-danger">Quit Game</button>
-            </div>
-
-            <!-- Tokens Display -->
-            <div class="tokens-container">
-                <h3>Victory Tokens (First to <span id="tokens-needed">2</span> wins!)</h3>
-                <div id="tokens-display"></div>
-            </div>
-
-            <!-- Leaderboard -->
-            <div class="leaderboard-container">
-                <h3>🏆 Leaderboard - Total Wins</h3>
-                <div id="leaderboard-display"></div>
-            </div>
-
-            <!-- Players Display -->
-            <div id="players-area">
-                <h3>Players</h3>
-                <div id="players-container"></div>
-            </div>
-
-            <!-- My Hand -->
-            <div id="my-hand-area">
-                <h3>Your Hand</h3>
-                <div id="my-hand"></div>
-            </div>
-
-            <!-- Card Action Modal -->
-            <div id="action-modal" class="modal" style="display: none;">
-                <div class="modal-content">
-                    <h3 id="action-title"></h3>
-                    <p id="action-description"></p>
-                    <div id="action-options"></div>
-                </div>
-            </div>
-
-            <!-- Round End Modal -->
-            <div id="round-end-modal" class="modal" style="display: none;">
-                <div class="modal-content">
-                    <h3>Round Complete!</h3>
-                    <p id="round-result"></p>
-                    <button id="next-round-btn" class="btn btn-primary">Next Round</button>
-                </div>
-            </div>
-
-            <!-- Game Over Modal -->
-            <div id="game-over-modal" class="modal" style="display: none;">
-                <div class="modal-content">
-                    <h3>🎉 Game Over! 🎉</h3>
-                    <p id="game-result"></p>
-                    <button id="play-again-btn" class="btn btn-primary">Play Again</button>
-                    <button id="leave-game-btn" class="btn btn-secondary">Leave Game</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
+    <div class="dimmer" aria-hidden="true"></div>
+    <div id="flights" aria-hidden="true"></div>
+    <canvas id="fx" aria-hidden="true"></canvas>
+    <div id="toast" class="toast" role="alert" hidden></div>
+    <script type="importmap">{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/" } }</script>
+    <script src="art.js"></script>
+    <script src="cards.js"></script>
+    <script src="voices.js"></script>
+    <script src="fx.js"></script>
     <script src="client.js"></script>
+    <script type="module" src="stage/stage.js"></script>
 </body>
 </html>

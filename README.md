@@ -11,6 +11,10 @@ npm start
 ```
 Then open http://localhost:3000
 
+**Play against bots:** open a table, press *Add a bot* on any empty seat, then *Deal the cards*. How they play is in [rl/STRATEGY.md](rl/STRATEGY.md).
+
+**Run the tests:** `npm test`
+
 **Deploy to Production:** See [DEPLOYMENT.md](DEPLOYMENT.md)
 
 ## Game Rules
@@ -42,7 +46,7 @@ Wizard's Gambit is a strategy card game where you keep just 1 spell card in your
 - **6 - Time Reversal (1 card)** ⏳ - View the discarded spell, may swap with yours
 - **5 - Puppet Master (2 cards)** 🎪 - Force a wizard to cast their spell (no effect)
 - **4 - Magic Ward (2 cards)** 🛡️ - Your spell is protected until your next turn
-- **3 - Power Duel (3 cards)** ⚔️ - Compare spells with another wizard, weaker is eliminated
+- **3 - Power Duel (3 cards)** ⚔️ - Compare spells with another wizard, weaker is eliminated. Only the two duellists see both spells; everyone else sees the losing one
 - **2 - Mystic Vision (3 cards)** 👁️ - Peek at the top spell in the deck, rearrange
 - **1 - Mind Reader (5 cards)** 💭 - Guess another wizard's spell (can't guess 1)
 - **0 - Wild Magic (1 card)** ✨ - Becomes most powerful if Archmage is in play
@@ -50,7 +54,7 @@ Wizard's Gambit is a strategy card game where you keep just 1 spell card in your
 ### Winning
 - Round ends when deck is empty or only 1 player remains
 - Highest card wins the round and gets a token
-- Ties: Compare highest card played face-up during the round
+- Ties: Highest sum of cards played face-up during the round wins; if still tied, nobody gets a token
 - First player to reach token goal wins the game!
 
 ## ✨ Features
@@ -63,6 +67,7 @@ Wizard's Gambit is a strategy card game where you keep just 1 spell card in your
 ✅ Leaderboard with total wins
 ✅ Session persistence (rejoin on disconnect)
 ✅ Mobile-responsive design
+✅ Bots trained by self-play that you can play against, at any table size
 
 ## 🛠️ Technology Stack
 
@@ -77,8 +82,18 @@ wizards-gambit/
 ├── server.js           # WebSocket server & game logic
 ├── public/
 │   ├── index.html      # Game UI
-│   ├── client.js       # Client-side logic
+│   ├── art.js          # Drawings: card scenes, characters, the room
+│   ├── cards.js        # Card texts and card faces
+│   ├── client.js       # Client-side logic, and the flat table used without WebGL
+│   ├── stage/          # The 3D table: room, wizards, cards, spell effects (?quality=0..3 fixes the detail level)
+│   ├── vendor/         # three.js (MIT)
+│   ├── fx.js           # Particles, lightning, synthesised sound
+│   ├── voices.js       # What the bots say
+│   ├── fonts/          # Self-hosted fonts (SIL OFL)
 │   └── styles.css      # Styling
+├── bot/                # Trained players: deduction, network, weights
+├── rl/                 # C++ simulator and PPO training (see rl/README.md)
+├── test/               # npm test
 ├── package.json        # Dependencies
 ├── render.yaml         # Render.com config
 └── DEPLOYMENT.md       # Deployment guide

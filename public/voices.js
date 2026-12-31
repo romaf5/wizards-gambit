@@ -1,0 +1,13 @@
+// What the bots say. One short line now and then, never about hidden cards.
+const VOICES = {
+    cat: { right: ['I smelled it on you.', 'Too easy. Purr.'], wrong: ['My whiskers lied.', 'I meant to do that.'], duel: ['Claws out.', 'Shall we dance?'], out: ['Eight lives left.', 'Hmph. Nap time.'], win: ['Naturally.', 'Bow. Then feed me.'], ward: ['Do not touch the fur.'], hit: ['Hiss!'], bored: ['I could nap through this turn.', 'Some of us have mice to catch.'] },
+    toad: { right: ['Ribbit. Got you, dear.', 'Old eyes see plenty.'], wrong: ['Bah! Swamp gas.', 'Must be the wrong mushroom.'], duel: ['Come here, dearie.', 'Mind the warts.'], out: ['Back to the bog.', 'Croak.'], win: ['Slow and slimy wins it.', 'Tea for everyone!'], ward: ['Nettles sting, dear.'], hit: ['Rude!'], bored: ['My tea is getting cold.', 'Take your time, dear. Not that much time.'] },
+    fox: { right: ['Read you like a menu.', 'You blinked.'], wrong: ['Ooh, sneaky. I like it.', 'Worth a try!'], duel: ['Want to bet on it?', 'Trust me.'], out: ['I let you have that.', 'Well played, thief.'], win: ['Was there ever any doubt?', 'Drinks are on you.'], ward: ['Cannot catch me now.'], hit: ['Hey, my tail!'], bored: ['Bluffing takes less time, you know.', 'Pick the wrong one. Go on.'] },
+    owl: { right: ['As calculated.', 'Elementary probability.'], wrong: ['Statistically unlucky.', 'Hoo. Recalculating.'], duel: ['The odds favour me.', 'A brief experiment.'], out: ['An outlier.', 'I shall write a paper on this.'], win: ['The numbers never lie.', 'Quod erat demonstrandum.'], ward: ['Precaution is wisdom.'], hit: ['Most irregular!'], bored: ['There are only two options.', 'I have read a whole chapter.'] },
+    bat: { right: ['I heard your heartbeat.', 'Darling, it was obvious.'], wrong: ['The dark is murky tonight.', 'How dreary.'], duel: ['Just a little bite.', 'Hold still, darling.'], out: ['Dawn already?', 'I shall sulk upside down.'], win: ['The night is mine.', 'Delicious.'], ward: ['Behind my wings I go.'], hit: ['My wings!'], bored: ['The sun will be up soon.', 'I have eternity. Still.'] },
+    hedgehog: { right: ['Oh! Was that right?', 'Hooray, I think!'], wrong: ['Oh dear, oh dear.', 'Sorry to bother you.'], duel: ['Prickly business!', 'Must we fight?'], out: ['I shall just roll away.', 'Good game, everyone!'], win: ['Me? Really? Me!', 'I must tell my mother!'], ward: ['Curling up now.'], hit: ['Eep!'], bored: ['No rush at all! ... Any idea yet?', 'I brought biscuits.'] }
+};
+const line = (kind, mood) => {
+    const lines = VOICES[kind]?.[mood];
+    return lines && lines[Math.floor(Math.random() * lines.length)];
+};

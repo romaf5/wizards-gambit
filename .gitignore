@@ -18,3 +18,9 @@ node_modules/
 
 # Environment
 .env
+
+# RL
+rl/.venv/
+rl/build/
+rl/runs/
+__pycache__/

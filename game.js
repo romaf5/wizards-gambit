@@ -393,9 +393,9 @@ function executeCardAction(card) {
                     return;
                 }
 
-                // Show guess options (2-10)
+                // Show guess options (0 and 2-10, guessing 1 is not allowed)
                 const guessOptions = [];
-                for (let i = 2; i <= 10; i++) {
+                for (const i of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
                     const cardDef = CARDS.find(c => c.value === i);
                     guessOptions.push({
                         text: `${i} - ${cardDef.name} ${cardDef.emoji}`,
